@@ -1,6 +1,8 @@
 """Paper B D.3c per-call verify-seed provider (synthetic only)."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from autoresearch.trackg import controller_v2_diff as d3c
@@ -124,6 +126,25 @@ def test_provider_rejects_malformed_pairs_before_verify_runs(tmp_path, bad_pair)
              calls=calls, worker_run_cap=None, llm_call_cap=None, budget=1)
 
     assert [call["run_id"] for call in calls] == ["s000_baseline", "s001"]
+
+
+def test_provider_exception_records_one_stop_before_verify_runs(tmp_path):
+    calls = []
+
+    def provider(_instance_seed, _call_index):
+        raise RuntimeError("synthetic provider failure")
+
+    with pytest.raises(d3c.D3CContractError, match="verify seed provider failed"):
+        _run(tmp_path, replies=[reply(lr("0.1", "0.2"))], controller=VerifyAtSteps((1,)),
+             keep_rule=KeepRule("discard"), provider=provider, calls=calls,
+             worker_run_cap=None, llm_call_cap=None, budget=1)
+
+    ledger = [json.loads(line) for line in
+              (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    stopped = [entry for entry in ledger if entry["decision"] == "stop_verify_worker_error"]
+    assert len(stopped) == 1
+    assert "verify seed provider failed" in stopped[0]["error"]
+    assert not any("_verify_" in call["run_id"] for call in calls)
 
 
 def test_provider_rejects_seed_reuse_on_the_second_verify(tmp_path):

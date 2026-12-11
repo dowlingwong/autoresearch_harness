@@ -56,7 +56,9 @@ the step (``manager_view``: no sealed test metric), the decision and the incumbe
 **D.3c C3 diff rule layer.**  Inert and duplicate diffs record ``rule_noop`` / ``rule_duplicate`` with the decided ``one_line/v1`` skip display.  ``execute_duplicates=True`` is the A0 switch: the unchanged runner writes and executes a detected duplicate, while the campaign retains the first-state registry and records ``action: execute``.  Inert diffs still do not run.  The switch uses a campaign-local ``EvaluatedStates`` wrapper, so ``diff_support``, ``runner`` and ``noise_floor``'s import closure are unchanged.
 
 **Optional D.3c C1 controller path.**  ``controller``, ``keep_rule`` and ``verify_seeds`` are all omitted
-by default, in which case the loop above is behaviourally unchanged.  When injected together, the
+by default, in which case the loop above is behaviourally unchanged.  ``verify_seed_provider`` may replace
+the static pair for the author-selected per-call policy; it receives the instance seed and proposer-call
+index and must return a fresh strict two-seed pair.  When injected together, the
 controller sees an :mod:`autoresearch.trackg.controller_v2_diff` E1 context after an uncharged diff
 apply-check against separate complete-tree-pinned incumbent/candidate snapshots and may execute or skip;
 E2 sees the same frozen E1 forecast plus the provisional outcome and may request exactly four seeded
