@@ -616,7 +616,7 @@ def run_v2_diff_campaign(
                 if timeouts[state] >= timeout_cap:
                     final = RunOutcome.divergent(TIMEOUT_REPEATED, timeouts=timeouts[state], code_state_sha256=state)
                     diff = result.record.get("diff") or {}
-                    evaluated.register(run_id, code_state_sha256=state,
+                    run_evaluated.register(run_id, code_state_sha256=state,
                                        normalised_diff_sha256=diff.get("normalised_diff_sha256"),
                                        incumbent_code_state_sha256=result.record.get("incumbent_code_state_sha256"))
                     entry["decision_hint"] = "timeout_repeated"

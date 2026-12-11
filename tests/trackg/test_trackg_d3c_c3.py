@@ -21,6 +21,7 @@ def lr(old, new):
 
 
 INERT = '--- a/train.py\n+++ b/train.py\n@@ -8,1 +8,1 @@\n-LEARNING_RATE = 0.1\n+LEARNING_RATE = 0.1\n'
+MODE_SLEEP = '--- a/train.py\n+++ b/train.py\n@@ -7,1 +7,1 @@\n-MODE = "ok"\n+MODE = "sleep"\n'
 
 
 def reply(diff):
@@ -83,6 +84,21 @@ def test_controller_execute_cannot_bypass_default_duplicate_rule(tmp_path):
     assert entries[2]["decision"] == "not_run_duplicate"
     assert entries[2]["rule_layer"]["action"] == "skip"
     assert entries[2]["control"]["e1"]["action"] == "execute"
+
+
+def test_a0_duplicate_registry_retains_repeated_timeout_state(tmp_path):
+    limits = ResourceLimits(provisional_timeout_seconds=0.1, kill_grace_seconds=0.1,
+                            uncapped_reason="synthetic C3 timeout fixture")
+    entries = run_v2_diff_campaign(
+        spec(), make_node(tmp_path), tmp_path / "runs",
+        V2DiffManager(Chat([reply(MODE_SLEEP), reply(MODE_SLEEP)]), "fixture"),
+        limits, 2, enable_v2_diff=True, unisolated_reason="synthetic C3 test",
+        execute_duplicates=True)
+    assert entries[1]["decision"] == "discarded_divergent"
+    assert entries[2]["runs"][0]["executed"] is True
+    assert entries[2]["rule_layer"]["rule"] == "rule_duplicate"
+    assert entries[2]["rule_layer"]["action"] == "execute"
+    assert entries[2]["rule_layer"]["duplicate_of"] == "s001_r1"
 
 
 def test_duplicate_switch_refuses_controller_composition(tmp_path):
