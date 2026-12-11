@@ -56,8 +56,9 @@ the step (``manager_view``: no sealed test metric), the decision and the incumbe
 **Optional D.3c C1 controller path.**  ``controller``, ``keep_rule`` and ``verify_seeds`` are all omitted
 by default, in which case the loop above is behaviourally unchanged.  When injected together, the
 controller sees an :mod:`autoresearch.trackg.controller_v2_diff` E1 context after an uncharged diff
-apply-check and may execute or skip; E2 sees the same E1 forecast plus the provisional outcome and may
-request exactly four seeded candidate/incumbent verification runs.  A separate injected keep rule then
+apply-check against separate complete-tree-pinned incumbent/candidate snapshots and may execute or skip;
+E2 sees the same frozen E1 forecast plus the provisional outcome and may request exactly four seeded
+candidate/incumbent verification runs.  A separate injected keep rule then
 decides keep/discard, replacing (not wrapping) the legacy strictly-better comparison.  Verify runs are
 recorded under their own ``verify`` block, are charged, and are never infrastructure-rerun.
 
@@ -73,6 +74,7 @@ through the same function (:mod:`autoresearch.trackg.audit_g5`).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -416,9 +418,10 @@ def run_v2_diff_campaign(
     llm_calls_used = 0
 
     def append(entry: dict[str, Any]) -> None:
-        entries.append(entry)
+        stored = copy.deepcopy(entry) if controller is not None else entry
+        entries.append(stored)
         with ledger.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
+            handle.write(json.dumps(stored, sort_keys=True, default=str) + "\n")
             handle.flush()
 
     def better(value: float, best: float | None) -> bool:
@@ -432,26 +435,46 @@ def run_v2_diff_campaign(
                              worker_runs_remaining=None, llm_call_cap=None,
                              llm_calls_used=llm_calls_used, llm_calls_remaining=None)
 
+    def append_stop(entry: dict[str, Any], decision: str, error: Exception) -> None:
+        """Append the complete step once, retaining the full decision chain."""
+        stopped = copy.deepcopy(entry)
+        stopped.update(schema=LEDGER_SCHEMA, step=entry.get("step"), decision=decision,
+                       error=f"{type(error).__name__}: {error}",
+                       incumbent_after=str(incumbent_dir), best_after=best,
+                       budget=budget_view(entry["step"]).to_dict())
+        append(stopped)
+
     def stop_controller(entry: dict[str, Any], error: Exception) -> None:
-        append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_controller_contract",
-                "error": f"{type(error).__name__}: {error}", "control": entry.get("control"),
-                "verify": entry.get("verify"), "runs": entry["runs"],
-                "incumbent_after": str(incumbent_dir), "best_after": best})
+        append_stop(entry, "stop_controller_contract", error)
         raise d3c.D3CContractError(f"STOP: D.3c controller contract: {error}") from error
 
     def ask_controller(entry: dict[str, Any], function: Callable[[Any], d3c.D3CDecision],
-                       context: Any, validator: Callable[[Any], d3c.D3CDecision]) -> d3c.D3CDecision:
+                       context: Any, validator: Callable[[Any], d3c.D3CDecision],
+                       prepared: d3c.PreparedE1 | None = None) -> d3c.D3CDecision:
         nonlocal llm_calls_used
         try:
+            if prepared is not None:
+                prepared.verify()
+            before = context.input_hash()
             decision = validator(function(context))
-            if decision.input_hash != context.input_hash():
+            if prepared is not None:
+                prepared.verify()
+            if context.input_hash() != before:
+                raise d3c.D3CContractError("context changed during the callback")
+            if decision.input_hash != before:
                 raise d3c.D3CContractError("decision input_hash does not bind the supplied context")
         except Exception as error:
+            if prepared is not None:
+                try:
+                    prepared.verify()
+                except Exception as verify_error:
+                    error = verify_error
             stop_controller(entry, error)
         llm_calls_used += decision.llm_calls
         return decision
 
-    def run_with_retries(step_tag: str, diff_text: str | None, entry: dict[str, Any]) -> Any:
+    def run_with_retries(step_tag: str, diff_text: str | None, entry: dict[str, Any],
+                         source_dir: Path | None = None) -> Any:
         """Run (and rerun) one code state; returns the final outcome or None if the diff was not run.
 
         Sets entry["decision_hint"]: "not_run_<status>", "timeout_repeated", "infrastructure_failure_final" or "ran"."""
@@ -460,7 +483,7 @@ def run_v2_diff_campaign(
         while True:
             run_id = step_tag + (f"_r{attempt}" if attempt else "")
             try:
-                result = runner_factory(spec, incumbent_dir, runs, frozen_pin=frozen_pin,
+                result = runner_factory(spec, source_dir or incumbent_dir, runs, frozen_pin=frozen_pin,
                                          protect_paths=(kit_dir,)).run(
                     run_id, limits, train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
                     evaluated=evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
@@ -506,7 +529,8 @@ def run_v2_diff_campaign(
             entry["decision_hint"] = "ran"
             return outcome, result
 
-    def run_verify(step_tag: str, diff_text: str, entry: dict[str, Any]) -> d3c.VerifyResult:
+    def run_verify(step_tag: str, diff_text: str, entry: dict[str, Any], *,
+                   source_dir: Path, prepared: d3c.PreparedE1) -> d3c.VerifyResult:
         """Run the declared r=2 candidate/incumbent pairs once each; never retry.
 
         The normal infrastructure rerun loop is intentionally not used: a verify
@@ -529,9 +553,7 @@ def run_v2_diff_campaign(
         def stop_verify(decision: str, error: Exception) -> None:
             meta["complete"] = False
             meta["stop_reason"] = decision
-            append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": decision,
-                    "error": f"{type(error).__name__}: {error}", "runs": entry["runs"], "verify": meta,
-                    "incumbent_after": str(incumbent_dir), "best_after": best})
+            append_stop(entry, decision, error)
             raise V2DiffCampaignError(f"STOP: D.3c verify {decision}: {error}") from error
 
         pairs: list[d3c.VerifyPair] = []
@@ -541,16 +563,18 @@ def run_v2_diff_campaign(
             for role in ("candidate", "incumbent"):
                 run_id = f"{step_tag}_verify_{'c' if role == 'candidate' else 'i'}{pair_index}"
                 try:
-                    result = runner_factory(spec, incumbent_dir, runs, frozen_pin=frozen_pin,
+                    prepared.verify()
+                    result = runner_factory(spec, source_dir, runs, frozen_pin=frozen_pin,
                                             protect_paths=(kit_dir,)).run(
                         run_id, limits, train_seed=seed, split_seed=seed,
                         diff_text=diff_text if role == "candidate" else None,
                         evaluated=None, register_evaluated=False, keep_code_snapshot=False,
                         interpreter=interpreter, expected_incumbent_state=expected_state[0])
+                except d3c.D3CContractError as error:
+                    append_stop(entry, "stop_controller_contract", error)
+                    raise
                 except IntegrityError as error:
-                    append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_integrity",
-                            "error": str(error), "runs": entry["runs"], "verify": meta,
-                            "incumbent_after": str(incumbent_dir)})
+                    append_stop(entry, "stop_integrity", error)
                     raise
                 record = manager_view(result.record)
                 record.update(verify_role=role, verify_pair=pair_index, verify_seed=seed,
@@ -563,10 +587,7 @@ def run_v2_diff_campaign(
                     try:
                         record_gate(result.record)
                     except Exception as error:
-                        append({"schema": LEDGER_SCHEMA, "step": entry.get("step"),
-                                "decision": "stop_unisolated", "error": f"{type(error).__name__}: {error}",
-                                "runs": entry["runs"], "verify": meta,
-                                "incumbent_after": str(incumbent_dir)})
+                        append_stop(entry, "stop_unisolated", error)
                         raise V2DiffCampaignError(f"STOP: verify run {run_id} failed the record gate: {error}") from error
                 if not result.record.get("executed") or result.outcome is None:
                     stop_verify("stop_verify_incomplete", d3c.D3CContractError(f"verify run {run_id} did not execute"))
@@ -645,22 +666,33 @@ def run_v2_diff_campaign(
                     entry["decision"] = "discarded"
             else:
                 assert keep_rule is not None
+                entry["control"] = {"schema": d3c.D3C_CONTROL_SCHEMA, "e1": None, "e2": []}
                 try:
-                    e1_context = d3c.prepare_e1(
+                    prepared = d3c.prepare_e1(
                         spec=spec, incumbent_dir=incumbent_dir, runs_root=runs, step_tag=f"s{step:03d}",
                         proposal=proposal, diff_text=recount.text, history=history, best=best,
                         budget=budget_view(step), evaluated=evaluated, frozen_pin=frozen_pin,
                         expected_incumbent_state=expected_state[0], interpreter=interpreter)
                 except Exception as error:
                     stop_controller(entry, error)
+                e1_context = prepared.context
                 entry["e1_candidate_path"] = str(e1_context.candidate_path)
-                entry["diff_application"] = dict(e1_context.diff_application)
-                e1_decision = ask_controller(entry, controller.decide_e1, e1_context, d3c.validate_e1_decision)
-                entry["control"] = {"schema": d3c.D3C_CONTROL_SCHEMA, "e1": e1_decision.to_dict(), "e2": []}
+                entry["e1_incumbent_snapshot_path"] = str(e1_context.incumbent_path)
+                entry["e1_incumbent_tree_sha256"] = e1_context.incumbent_tree_sha256
+                entry["e1_candidate_tree_sha256"] = e1_context.candidate_tree_sha256
+                entry["diff_application"] = d3c.thaw_json(e1_context.diff_application)
+                e1_decision = ask_controller(entry, controller.decide_e1, e1_context, d3c.validate_e1_decision,
+                                             prepared=prepared)
+                entry["control"]["e1"] = e1_decision.to_dict()
                 if e1_decision.action == "skip":
                     entry["decision"] = "skipped"
                 else:
-                    outcome, result = run_with_retries(f"s{step:03d}", recount.text, entry)
+                    try:
+                        prepared.verify()
+                    except Exception as error:
+                        stop_controller(entry, error)
+                    outcome, result = run_with_retries(f"s{step:03d}", recount.text, entry,
+                                                       source_dir=prepared.incumbent_snapshot.path)
                     hint = entry.pop("decision_hint")
                     if outcome is not None:
                         entry["final_outcome"] = outcome.to_dict()
@@ -672,28 +704,34 @@ def run_v2_diff_campaign(
                         try:
                             e2_context = d3c.E2Context(
                                 epoch="E2", e1=e1_context, e1_decision=e1_decision,
+                                e1_decision_hash=e1_decision.payload_hash(),
                                 provisional_outcome=outcome.to_dict(), provisional_run=manager_view(result.record),
                                 delta_vs_best=delta, budget=budget_view(step))
                         except Exception as error:
                             stop_controller(entry, error)
                         e2_decision = ask_controller(entry, controller.decide_e2, e2_context,
-                                                     lambda decision: d3c.validate_e2_decision(decision))
+                                                     lambda decision: d3c.validate_e2_decision(decision),
+                                                     prepared=prepared)
                         entry["control"]["e2"].append(e2_decision.to_dict())
                         if e2_decision.action == "verify":
                             if outcome.kind != OK:
                                 stop_controller(entry, d3c.D3CContractError(
                                     "verify is infeasible without an ok provisional outcome"))
-                            verify_result = run_verify(f"s{step:03d}", recount.text, entry)
+                            verify_result = run_verify(f"s{step:03d}", recount.text, entry,
+                                                       source_dir=prepared.incumbent_snapshot.path,
+                                                       prepared=prepared)
                             try:
                                 e2_context = d3c.E2Context(
                                     epoch="E2", e1=e1_context, e1_decision=e1_decision,
+                                    e1_decision_hash=e1_decision.payload_hash(),
                                     provisional_outcome=outcome.to_dict(), provisional_run=manager_view(result.record),
                                     delta_vs_best=delta, budget=budget_view(step), verify=verify_result)
                             except Exception as error:
                                 stop_controller(entry, error)
                             after_verify = ask_controller(
                                 entry, controller.decide_e2, e2_context,
-                                lambda decision: d3c.validate_e2_decision(decision, after_verify=True))
+                                lambda decision: d3c.validate_e2_decision(decision, after_verify=True),
+                                prepared=prepared)
                             entry["control"]["e2"].append(after_verify.to_dict())
                         if hint == "infrastructure_failure_final":
                             entry["decision"] = hint
@@ -701,7 +739,7 @@ def run_v2_diff_campaign(
                             entry["decision"] = "discarded_divergent"
                         elif outcome.kind == OK:
                             keep_decision = ask_controller(entry, keep_rule.decide, e2_context,
-                                                           d3c.validate_keep_decision)
+                                                           d3c.validate_keep_decision, prepared=prepared)
                             entry["control"]["keep"] = keep_decision.to_dict()
                             if keep_decision.action == "keep":
                                 best, incumbent_dir = outcome.value, result.code_dir

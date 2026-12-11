@@ -22,6 +22,12 @@ Epochs
   that same E2 context.  The legacy strictly-better rule is not consulted when
   this injectable path is in use.
 
+Controllers receive recursively frozen JSON and separate incumbent/candidate
+snapshots, never the live run incumbent.  The campaign pins complete tree
+manifests (including uncovered files, new files, modes and symlink targets) and
+verifies the live tree and both snapshots before and after every callback.  A
+mutation is a contract STOP before another worker can consume it.
+
 The campaign owns all transitions, accounting and ledger writes.  Controllers
 only return decisions.  ``worker_runs`` on a decision is the required charge
 (execute = 1, verify = 4, all final/no-run actions = 0); C1 reports it for the
@@ -35,9 +41,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from autoresearch.trackg.diff_support import EvaluatedStates, apply_diff, code_state_hashes
@@ -60,19 +70,42 @@ class D3CContractError(ValueError):
     """A malformed controller contract or missing epoch state; fail closed."""
 
 
-def _json_copy(value: Mapping[str, Any], name: str) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
-        raise D3CContractError(f"{name} must be a mapping")
-    payload = dict(value)
-    try:
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise D3CContractError(f"{name} must be JSON-serialisable without NaN: {error}") from error
-    return payload
+def _freeze_json(value: Any, name: str) -> Any:
+    """Recursively copy JSON into immutable mappings/tuples; reject non-JSON values."""
+    if value is None or type(value) in {str, bool, int}:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise D3CContractError(f"{name} must not contain NaN or infinity")
+        return value
+    if isinstance(value, Mapping):
+        payload: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise D3CContractError(f"{name} mapping keys must be strings")
+            payload[key] = _freeze_json(item, f"{name}.{key}")
+        return MappingProxyType(payload)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item, f"{name}[{index}]") for index, item in enumerate(value))
+    raise D3CContractError(f"{name} contains non-JSON value {type(value).__name__}")
+
+
+def _thaw_json(value: Any) -> Any:
+    """Return a fresh mutable JSON copy of a recursively frozen value."""
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
+def thaw_json(value: Any) -> Any:
+    """Public deep-copy helper for ledger records built from frozen contexts."""
+    return _thaw_json(value)
 
 
 def _canonical_hash(payload: Mapping[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+    raw = json.dumps(_thaw_json(payload), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -165,13 +198,20 @@ class D3CDecision:
             raise D3CContractError("controller_version must be a non-empty string")
         if not isinstance(self.input_hash, str):
             raise D3CContractError("input_hash must be a string")
-        object.__setattr__(self, "forecast", _json_copy(self.forecast, "forecast"))
-        object.__setattr__(self, "detail", _json_copy(self.detail, "detail"))
+        object.__setattr__(self, "forecast", _freeze_json(self.forecast, "forecast"))
+        object.__setattr__(self, "detail", _freeze_json(self.detail, "detail"))
+
+    def _payload(self) -> dict[str, Any]:
+        return {"action": self.action, "worker_runs": self.worker_runs, "llm_calls": self.llm_calls,
+                "forecast": _thaw_json(self.forecast), "detail": _thaw_json(self.detail),
+                "controller_version": self.controller_version, "input_hash": self.input_hash}
+
+    def payload_hash(self) -> str:
+        """Digest of the complete decision, including the nested E1 forecast."""
+        return _canonical_hash(self._payload())
 
     def to_dict(self) -> dict[str, Any]:
-        return {"action": self.action, "worker_runs": self.worker_runs, "llm_calls": self.llm_calls,
-                "forecast": dict(self.forecast), "detail": dict(self.detail),
-                "controller_version": self.controller_version, "input_hash": self.input_hash}
+        return {**self._payload(), "payload_hash": self.payload_hash()}
 
 
 @dataclass(frozen=True)
@@ -183,6 +223,8 @@ class E1Context:
     proposal: DiffProposal
     incumbent_path: Path
     candidate_path: Path
+    incumbent_tree_sha256: str
+    candidate_tree_sha256: str
     history: tuple[Mapping[str, Any], ...]
     best: float | None
     diff_application: Mapping[str, Any]
@@ -198,15 +240,19 @@ class E1Context:
             raise D3CContractError("E1Context paths must be pathlib.Path values")
         if not self.incumbent_path.is_dir() or not self.candidate_path.is_dir():
             raise D3CContractError("E1Context incumbent/candidate path is missing")
-        application = _json_copy(self.diff_application, "diff_application")
+        for name in ("incumbent_tree_sha256", "candidate_tree_sha256"):
+            digest = getattr(self, name)
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise D3CContractError(f"E1Context {name} must be a sha256")
+        application = _freeze_json(self.diff_application, "diff_application")
         if application.get("status") not in {"applied", "refused", "inert", "duplicate"} \
                 or not isinstance(application.get("provenance"), Mapping):
             raise D3CContractError("E1Context has no complete diff application/provenance state")
         object.__setattr__(self, "diff_application", application)
         if not isinstance(self.budget, D3CBudget):
             raise D3CContractError("E1Context needs D3CBudget state")
-        object.__setattr__(self, "node", _json_copy(self.node, "node"))
-        history = tuple(_json_copy(item, "history item") for item in self.history)
+        object.__setattr__(self, "node", _freeze_json(self.node, "node"))
+        history = tuple(_freeze_json(item, "history item") for item in self.history)
         object.__setattr__(self, "history", history)
 
     def to_record(self) -> dict[str, Any]:
@@ -215,9 +261,11 @@ class E1Context:
                              "rationale": self.proposal.rationale, "summary": self.proposal.summary,
                              "objective": self.proposal.objective, "diff": self.proposal.diff},
                 "incumbent_path": str(self.incumbent_path), "candidate_path": str(self.candidate_path),
-                "history": [dict(item) for item in self.history], "best": self.best,
-                "diff_application": dict(self.diff_application), "budget": self.budget.to_dict(),
-                "node": dict(self.node)}
+                "incumbent_tree_sha256": self.incumbent_tree_sha256,
+                "candidate_tree_sha256": self.candidate_tree_sha256,
+                "history": _thaw_json(self.history), "best": self.best,
+                "diff_application": _thaw_json(self.diff_application), "budget": self.budget.to_dict(),
+                "node": _thaw_json(self.node)}
 
     def input_hash(self) -> str:
         return _canonical_hash(self.to_record())
@@ -234,8 +282,8 @@ class VerifyPair:
 
     def __post_init__(self) -> None:
         _nonnegative_int(self.seed, "verify seed")
-        object.__setattr__(self, "candidate", _json_copy(self.candidate, "verify candidate record"))
-        object.__setattr__(self, "incumbent", _json_copy(self.incumbent, "verify incumbent record"))
+        object.__setattr__(self, "candidate", _freeze_json(self.candidate, "verify candidate record"))
+        object.__setattr__(self, "incumbent", _freeze_json(self.incumbent, "verify incumbent record"))
         for name in ("candidate_value", "incumbent_value", "delta"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)
@@ -249,7 +297,7 @@ class VerifyPair:
             raise D3CContractError("verify delta must equal candidate_value - incumbent_value")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"seed": self.seed, "candidate": dict(self.candidate), "incumbent": dict(self.incumbent),
+        return {"seed": self.seed, "candidate": _thaw_json(self.candidate), "incumbent": _thaw_json(self.incumbent),
                 "candidate_value": self.candidate_value, "incumbent_value": self.incumbent_value,
                 "delta": self.delta}
 
@@ -265,22 +313,62 @@ class VerifyResult:
     charged_worker_runs: int = VERIFY_WORKER_RUNS
 
     def __post_init__(self) -> None:
-        if self.r != VERIFY_R or len(self.seeds) != VERIFY_R or len(self.pairs) != VERIFY_R:
+        if type(self.r) is not int or self.r != VERIFY_R or len(self.seeds) != VERIFY_R or len(self.pairs) != VERIFY_R:
             raise D3CContractError(f"verify requires exactly r={VERIFY_R} seed pairs")
         seeds = tuple(_nonnegative_int(seed, "verify seed") for seed in self.seeds)
-        if len(set(seeds)) != VERIFY_R:
-            raise D3CContractError("verify seeds must be distinct")
+        if len(set(seeds)) != VERIFY_R or not seeds[0] < seeds[1]:
+            raise D3CContractError("verify seeds must be distinct and strictly increasing")
+        if type(self.charged_worker_runs) is not int or self.charged_worker_runs != VERIFY_WORKER_RUNS \
+                or len(self.planned_runs) != VERIFY_WORKER_RUNS:
+            raise D3CContractError(f"verify must charge exactly {VERIFY_WORKER_RUNS} planned worker runs")
         if tuple(pair.seed for pair in self.pairs) != seeds:
             raise D3CContractError("verify pairs do not match the declared seeds")
-        if self.charged_worker_runs != VERIFY_WORKER_RUNS or len(self.planned_runs) != VERIFY_WORKER_RUNS:
-            raise D3CContractError(f"verify must charge exactly {VERIFY_WORKER_RUNS} planned worker runs")
+        planned = tuple(_freeze_json(run, "verify planned run") for run in self.planned_runs)
+        prefixes: set[str] = set()
+        for index, run in enumerate(planned):
+            pair_index, seed_index = divmod(index, 2)
+            pair_number, seed = pair_index + 1, seeds[seed_index]
+            role = "candidate" if seed_index == 0 else "incumbent"
+            run_id = run.get("run_id")
+            match = re.fullmatch(r"(.+)_verify_([ci])([12])", run_id) if isinstance(run_id, str) else None
+            if match is None:
+                raise D3CContractError("verify planned run has a non-canonical run_id")
+            prefixes.add(match.group(1))
+            if match.group(2) != ("c" if role == "candidate" else "i") or match.group(3) != str(pair_number) \
+                    or run.get("pair_index") != pair_number or run.get("seed") != seed or run.get("role") != role:
+                raise D3CContractError("verify planned runs do not bind the declared candidate/incumbent pairs")
+        if len(prefixes) != 1:
+            raise D3CContractError("verify planned runs must share one step prefix")
+        for pair_index, pair in enumerate(self.pairs, start=1):
+            seed = seeds[pair_index - 1]
+            for role, record, planned_index in (("candidate", pair.candidate, 2 * (pair_index - 1)),
+                                                 ("incumbent", pair.incumbent, 2 * (pair_index - 1) + 1)):
+                expected = planned[planned_index]
+                if record.get("run_id") != expected.get("run_id") or record.get("executed") is not True \
+                        or record.get("charged_worker_run") is not True \
+                        or record.get("verify_role") != role or record.get("verify_pair") != pair_index \
+                        or record.get("verify_seed") != seed:
+                    raise D3CContractError("verify pair record is not bound to its planned charged run")
+                record_seeds = record.get("seeds")
+                if not isinstance(record_seeds, Mapping) or record_seeds.get("train") != seed \
+                        or record_seeds.get("split") != seed:
+                    raise D3CContractError("verify pair record does not use the declared seed")
+                outcome = record.get("outcome")
+                if not isinstance(outcome, Mapping) or outcome.get("kind") not in {"ok", "divergent"}:
+                    raise D3CContractError("completed verify cannot contain an infrastructure outcome")
+                value = pair.candidate_value if role == "candidate" else pair.incumbent_value
+                if outcome.get("kind") == "ok":
+                    if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                            or not math.isfinite(value) or outcome.get("value") != value:
+                        raise D3CContractError("verify pair value does not match its ok run record")
+                elif value is not None:
+                    raise D3CContractError("a divergent verify run must have no comparison value")
         object.__setattr__(self, "seeds", seeds)
-        object.__setattr__(self, "planned_runs", tuple(_json_copy(run, "verify planned run")
-                                                       for run in self.planned_runs))
+        object.__setattr__(self, "planned_runs", planned)
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema": D3C_VERIFY_SCHEMA, "r": self.r, "seeds": list(self.seeds),
-                "planned_runs": [dict(run) for run in self.planned_runs],
+                "planned_runs": _thaw_json(self.planned_runs),
                 "pairs": [pair.to_dict() for pair in self.pairs],
                 "charged_worker_runs": self.charged_worker_runs, "complete": True}
 
@@ -292,6 +380,7 @@ class E2Context:
     epoch: Literal["E2"]
     e1: E1Context
     e1_decision: D3CDecision
+    e1_decision_hash: str
     provisional_outcome: Mapping[str, Any]
     provisional_run: Mapping[str, Any]
     delta_vs_best: float | None
@@ -305,13 +394,15 @@ class E2Context:
             raise D3CContractError("E2Context is missing its executed E1 decision")
         if self.e1_decision.input_hash != self.e1.input_hash():
             raise D3CContractError("E1 decision is not bound to the E1 context")
+        if self.e1_decision_hash != self.e1_decision.payload_hash():
+            raise D3CContractError("E1 decision payload digest changed before E2")
         if not isinstance(self.budget, D3CBudget):
             raise D3CContractError("E2Context needs D3CBudget state")
-        outcome = _json_copy(self.provisional_outcome, "provisional_outcome")
+        outcome = _freeze_json(self.provisional_outcome, "provisional_outcome")
         if outcome.get("kind") not in {"ok", "divergent", "infrastructure_failure"}:
             raise D3CContractError("E2Context has no valid provisional outcome")
         object.__setattr__(self, "provisional_outcome", outcome)
-        object.__setattr__(self, "provisional_run", _json_copy(self.provisional_run, "provisional_run"))
+        object.__setattr__(self, "provisional_run", _freeze_json(self.provisional_run, "provisional_run"))
         if self.verify is not None and not isinstance(self.verify, VerifyResult):
             raise D3CContractError("E2Context verify state must be a VerifyResult")
         if self.verify is not None and outcome.get("kind") != "ok":
@@ -327,8 +418,9 @@ class E2Context:
 
     def to_record(self) -> dict[str, Any]:
         return {"epoch": self.epoch, "e1": self.e1.to_record(), "e1_decision": self.e1_decision.to_dict(),
-                "provisional_outcome": dict(self.provisional_outcome),
-                "provisional_run": dict(self.provisional_run), "delta_vs_best": self.delta_vs_best,
+                "e1_decision_hash": self.e1_decision_hash,
+                "provisional_outcome": _thaw_json(self.provisional_outcome),
+                "provisional_run": _thaw_json(self.provisional_run), "delta_vs_best": self.delta_vs_best,
                 "budget": self.budget.to_dict(), "verify": self.verify.to_dict() if self.verify else None}
 
     def input_hash(self) -> str:
@@ -346,18 +438,14 @@ class D3CKeepRule(Protocol):
 
 
 def validate_verify_seeds(seeds: Sequence[int] | None) -> tuple[int, ...]:
-    """Refuse absent, malformed, duplicated or non-r=2 verify declarations."""
-    if seeds is None or isinstance(seeds, (str, bytes)):
-        raise D3CContractError(f"controller mode requires exactly {VERIFY_R} declared verify seeds")
-    try:
-        values = tuple(seeds)
-    except TypeError as error:
-        raise D3CContractError("verify seeds must be a sequence of integers") from error
-    if len(values) != VERIFY_R:
-        raise D3CContractError(f"verify requires exactly {VERIFY_R} declared seeds, got {len(values)}")
-    values = tuple(_nonnegative_int(seed, "verify seed") for seed in values)
-    if len(set(values)) != VERIFY_R:
-        raise D3CContractError("verify seeds must be distinct")
+    """Refuse absent, malformed, unordered, duplicated or non-r=2 declarations."""
+    if not isinstance(seeds, (list, tuple)):
+        raise D3CContractError(f"controller mode requires an ordered list/tuple of {VERIFY_R} verify seeds")
+    if len(seeds) != VERIFY_R:
+        raise D3CContractError(f"verify requires exactly {VERIFY_R} declared seeds, got {len(seeds)}")
+    values = tuple(_nonnegative_int(seed, "verify seed") for seed in seeds)
+    if len(set(values)) != VERIFY_R or not values[0] < values[1]:
+        raise D3CContractError("verify seeds must be distinct and strictly increasing")
     return values
 
 
@@ -384,6 +472,76 @@ def validate_keep_decision(decision: Any) -> D3CDecision:
     return decision
 
 
+def _tree_manifest(root: Path) -> dict[str, Any]:
+    """Hash every directory entry, including uncovered/new files and symlinks."""
+    root = Path(root)
+    if not root.is_dir():
+        raise D3CContractError(f"tree snapshot root is missing: {root}")
+    manifest: dict[str, Any] = {}
+
+    def visit(path: Path, relative: str) -> None:
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            manifest[relative] = {"kind": "symlink", "target": os.readlink(path), "mode": mode}
+        elif stat.S_ISDIR(info.st_mode):
+            manifest[relative] = {"kind": "dir", "mode": mode}
+            for name in sorted(os.listdir(path)):
+                visit(path / name, f"{relative}/{name}" if relative else name)
+        elif stat.S_ISREG(info.st_mode):
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            manifest[relative] = {"kind": "file", "mode": mode, "size": info.st_size,
+                                  "sha256": digest.hexdigest()}
+        else:
+            raise D3CContractError(f"unsupported special file in tree snapshot: {path}")
+
+    visit(root, "")
+    return manifest
+
+
+def _tree_digest(manifest: Mapping[str, Any]) -> str:
+    return _canonical_hash(manifest)
+
+
+@dataclass(frozen=True)
+class TreeSnapshot:
+    """A complete-tree binding retained privately by the campaign."""
+
+    path: Path
+    manifest: Mapping[str, Any]
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Path) or not self.path.is_dir():
+            raise D3CContractError("tree snapshot path is missing")
+        object.__setattr__(self, "manifest", _freeze_json(self.manifest, "tree manifest"))
+        if self.sha256 != _tree_digest(self.manifest):
+            raise D3CContractError("tree snapshot digest does not match its manifest")
+
+    def verify(self) -> None:
+        current = _tree_manifest(self.path)
+        if _tree_digest(current) != self.sha256:
+            raise D3CContractError(f"tree snapshot tampered: {self.path}")
+
+
+@dataclass(frozen=True)
+class PreparedE1:
+    """Private snapshot bindings; only ``context`` is given to a controller."""
+
+    context: E1Context
+    live_incumbent: TreeSnapshot
+    incumbent_snapshot: TreeSnapshot
+    candidate_snapshot: TreeSnapshot
+
+    def verify(self) -> None:
+        self.live_incumbent.verify()
+        self.incumbent_snapshot.verify()
+        self.candidate_snapshot.verify()
+
+
 def prepare_e1(
     *,
     spec: TrackGNodeSpec,
@@ -399,31 +557,39 @@ def prepare_e1(
     frozen_pin: Mapping[str, str],
     expected_incumbent_state: str | None,
     interpreter: str,
-) -> E1Context:
-    """Materialise and apply-check the candidate without charging a worker run.
+) -> PreparedE1:
+    """Create pinned incumbent/candidate snapshots and apply-check without a worker run.
 
-    The snapshot is retained as audit evidence (including for an E1 skip).  It
-    is separate from every real run directory and never registers an evaluated
-    state; the normal runner repeats the check on its own working copy.
+    The controller sees only the snapshots.  Provisional and verify runners
+    consume the pinned incumbent snapshot after :meth:`PreparedE1.verify`; the
+    live incumbent is never exposed to a callback.
     """
     from autoresearch.trackg import isolation  # local: keep the protocol module's import surface small
 
     preflight_dir = runs_root / f"{step_tag}_e1"
+    incumbent_snapshot_path = preflight_dir / "incumbent"
     work = preflight_dir / "work"
-    candidate = preflight_dir / "code"
+    candidate_snapshot_path = preflight_dir / "candidate"
     try:
         preflight_dir.mkdir()
-        shutil.copytree(incumbent_dir, work, symlinks=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
-        if isolation.frozen_file_hashes(work, spec.frozen_paths) != dict(frozen_pin):
+        shutil.copytree(incumbent_dir, incumbent_snapshot_path, symlinks=True)
+        if isolation.frozen_file_hashes(incumbent_snapshot_path, spec.frozen_paths) != dict(frozen_pin):
             raise D3CContractError("E1 preflight frozen-file pin differs from the campaign pin")
-        _, raw_state = code_state_hashes(work, spec.to_base_node_spec())
+        _, raw_state = code_state_hashes(incumbent_snapshot_path, spec.to_base_node_spec())
         if expected_incumbent_state is not None and raw_state != expected_incumbent_state:
             raise D3CContractError("E1 preflight incumbent code state differs from the campaign state")
+        shutil.copytree(incumbent_snapshot_path, work, symlinks=True)
         application = apply_diff(work, diff_text, spec.to_base_node_spec(), evaluated=evaluated,
                                  allow_new_files=spec.allow_new_files, interpreter=interpreter)
-        shutil.copytree(work, candidate, symlinks=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+        shutil.copytree(work, candidate_snapshot_path, symlinks=True)
+        live_manifest = _tree_manifest(incumbent_dir)
+        incumbent_manifest = _tree_manifest(incumbent_snapshot_path)
+        candidate_manifest = _tree_manifest(candidate_snapshot_path)
+        live = TreeSnapshot(Path(incumbent_dir), live_manifest, _tree_digest(live_manifest))
+        incumbent = TreeSnapshot(incumbent_snapshot_path, incumbent_manifest, _tree_digest(incumbent_manifest))
+        candidate = TreeSnapshot(candidate_snapshot_path, candidate_manifest, _tree_digest(candidate_manifest))
+        if live.sha256 != incumbent.sha256:
+            raise D3CContractError("E1 incumbent snapshot is not a complete copy of the live incumbent")
     except D3CContractError:
         raise
     except Exception as error:
@@ -433,8 +599,12 @@ def prepare_e1(
             "run_budget": {"kind": spec.run_budget.kind, "value": spec.run_budget.value},
             "seed_env": {"train": spec.seed_env[0], "split": spec.seed_env[1]},
             "node_spec_sha256": spec.raw_sha256}
-    return E1Context(epoch="E1", step=budget.proposal_calls_used, proposal=proposal,
-                     incumbent_path=incumbent_dir, candidate_path=candidate, history=tuple(history), best=best,
-                     diff_application={"status": application.status, "applied": application.applied,
-                                       "provenance": dict(application.provenance)},
-                     budget=budget, node=node)
+    context = E1Context(epoch="E1", step=budget.proposal_calls_used, proposal=proposal,
+                        incumbent_path=incumbent_snapshot_path, candidate_path=candidate_snapshot_path,
+                        incumbent_tree_sha256=incumbent.sha256, candidate_tree_sha256=candidate.sha256,
+                        history=tuple(history), best=best,
+                        diff_application={"status": application.status, "applied": application.applied,
+                                          "provenance": dict(application.provenance)},
+                        budget=budget, node=node)
+    return PreparedE1(context=context, live_incumbent=live, incumbent_snapshot=incumbent,
+                      candidate_snapshot=candidate)
