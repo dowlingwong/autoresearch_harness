@@ -58,9 +58,12 @@ by default, in which case the loop above is behaviourally unchanged.  When injec
 controller sees an :mod:`autoresearch.trackg.controller_v2_diff` E1 context after an uncharged diff
 apply-check against separate complete-tree-pinned incumbent/candidate snapshots and may execute or skip;
 E2 sees the same frozen E1 forecast plus the provisional outcome and may request exactly four seeded
-candidate/incumbent verification runs.  A separate injected keep rule then
-decides keep/discard, replacing (not wrapping) the legacy strictly-better comparison.  Verify runs are
-recorded under their own ``verify`` block, are charged, and are never infrastructure-rerun.
+candidate/incumbent verification runs.  The runner-produced candidate is pinned and
+bound to the E1 candidate digest before E2; every kept promotion becomes the expected
+complete-tree digest for the next step.  A separate injected keep rule then decides
+keep/discard, replacing (not wrapping) the legacy strictly-better comparison.  Verify
+runs are recorded under their own ``verify`` block, are charged, and are never
+infrastructure-rerun.
 
 **Hunk-header recount** (R1-G5-DIFF-RECOUNT, option A; :func:`recount_hunk_headers`).  Before a proposal's diff
 goes to the runner, the line counts of its hunk headers are recomputed from the hunk bodies (``git apply
@@ -77,6 +80,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -416,6 +421,7 @@ def run_v2_diff_campaign(
     # loop keeps its original behaviour and ledger shape.
     worker_runs_used = 0
     llm_calls_used = 0
+    expected_incumbent_tree: d3c.TreeSnapshot | None = None
 
     def append(entry: dict[str, Any]) -> None:
         stored = copy.deepcopy(entry) if controller is not None else entry
@@ -435,6 +441,12 @@ def run_v2_diff_campaign(
                              worker_runs_remaining=None, llm_call_cap=None,
                              llm_calls_used=llm_calls_used, llm_calls_remaining=None)
 
+    def verify_bindings(prepared: d3c.PreparedE1 | None, promoted: d3c.TreeSnapshot | None) -> None:
+        if prepared is not None:
+            prepared.verify()
+        if promoted is not None:
+            promoted.verify()
+
     def append_stop(entry: dict[str, Any], decision: str, error: Exception) -> None:
         """Append the complete step once, retaining the full decision chain."""
         stopped = copy.deepcopy(entry)
@@ -450,31 +462,55 @@ def run_v2_diff_campaign(
 
     def ask_controller(entry: dict[str, Any], function: Callable[[Any], d3c.D3CDecision],
                        context: Any, validator: Callable[[Any], d3c.D3CDecision],
-                       prepared: d3c.PreparedE1 | None = None) -> d3c.D3CDecision:
+                       prepared: d3c.PreparedE1 | None = None,
+                       promoted: d3c.TreeSnapshot | None = None) -> d3c.D3CDecision:
         nonlocal llm_calls_used
         try:
-            if prepared is not None:
-                prepared.verify()
+            verify_bindings(prepared, promoted)
             before = context.input_hash()
             decision = validator(function(context))
-            if prepared is not None:
-                prepared.verify()
+            verify_bindings(prepared, promoted)
             if context.input_hash() != before:
                 raise d3c.D3CContractError("context changed during the callback")
             if decision.input_hash != before:
                 raise d3c.D3CContractError("decision input_hash does not bind the supplied context")
         except Exception as error:
-            if prepared is not None:
-                try:
-                    prepared.verify()
-                except Exception as verify_error:
-                    error = verify_error
+            try:
+                verify_bindings(prepared, promoted)
+            except Exception as verify_error:
+                error = verify_error
             stop_controller(entry, error)
         llm_calls_used += decision.llm_calls
         return decision
 
+    def execute_runner(run_id: str, source_snapshot: d3c.TreeSnapshot | None,
+                       **run_kwargs: Any) -> Any:
+        """Run from a private verified copy so callbacks cannot race the source copy."""
+        if source_snapshot is None:
+            return runner_factory(spec, incumbent_dir, runs, frozen_pin=frozen_pin,
+                                  protect_paths=(kit_dir,)).run(run_id, limits, **run_kwargs)
+        try:
+            source_snapshot.verify()
+            with tempfile.TemporaryDirectory(prefix="d3c-exec-") as temporary:
+                execution_root = Path(temporary) / "source"
+                shutil.copytree(source_snapshot.path, execution_root, symlinks=True)
+                source_snapshot.verify()
+                execution = d3c.pin_tree(execution_root)
+                if execution.sha256 != source_snapshot.sha256:
+                    raise d3c.D3CContractError("private execution copy differs from the pinned source")
+                execution.verify()
+                result = runner_factory(spec, execution_root, runs, frozen_pin=frozen_pin,
+                                        protect_paths=(kit_dir,)).run(run_id, limits, **run_kwargs)
+                execution.verify()
+                source_snapshot.verify()
+                return result
+        except d3c.D3CContractError:
+            raise
+        except Exception as error:
+            raise d3c.D3CContractError(f"pinned runner copy/run failed: {type(error).__name__}: {error}") from error
+
     def run_with_retries(step_tag: str, diff_text: str | None, entry: dict[str, Any],
-                         source_dir: Path | None = None) -> Any:
+                         source_snapshot: d3c.TreeSnapshot | None = None) -> Any:
         """Run (and rerun) one code state; returns the final outcome or None if the diff was not run.
 
         Sets entry["decision_hint"]: "not_run_<status>", "timeout_repeated", "infrastructure_failure_final" or "ran"."""
@@ -483,9 +519,8 @@ def run_v2_diff_campaign(
         while True:
             run_id = step_tag + (f"_r{attempt}" if attempt else "")
             try:
-                result = runner_factory(spec, source_dir or incumbent_dir, runs, frozen_pin=frozen_pin,
-                                         protect_paths=(kit_dir,)).run(
-                    run_id, limits, train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
+                result = execute_runner(
+                    run_id, source_snapshot, train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
                     evaluated=evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
             except IntegrityError as error:
                 append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_integrity",
@@ -530,7 +565,29 @@ def run_v2_diff_campaign(
             return outcome, result
 
     def run_verify(step_tag: str, diff_text: str, entry: dict[str, Any], *,
-                   source_dir: Path, prepared: d3c.PreparedE1) -> d3c.VerifyResult:
+                   source_snapshot: d3c.TreeSnapshot, prepared: d3c.PreparedE1,
+                   promoted: d3c.TreeSnapshot) -> d3c.VerifyResult:
+        """Run verify with exactly one complete STOP record for every ordinary abort."""
+        stop_recorded = False
+
+        def record_stop(decision: str, error: Exception) -> None:
+            nonlocal stop_recorded
+            if stop_recorded:
+                return
+            stop_recorded = True
+            append_stop(entry, decision, error)
+
+        try:
+            return _run_verify(step_tag, diff_text, entry, source_snapshot=source_snapshot,
+                               prepared=prepared, promoted=promoted, record_stop=record_stop)
+        except Exception as error:
+            record_stop("stop_verify_worker_error", error)
+            raise
+
+    def _run_verify(step_tag: str, diff_text: str, entry: dict[str, Any], *,
+                    source_snapshot: d3c.TreeSnapshot, prepared: d3c.PreparedE1,
+                    promoted: d3c.TreeSnapshot,
+                    record_stop: Callable[[str, Exception], None]) -> d3c.VerifyResult:
         """Run the declared r=2 candidate/incumbent pairs once each; never retry.
 
         The normal infrastructure rerun loop is intentionally not used: a verify
@@ -553,7 +610,7 @@ def run_v2_diff_campaign(
         def stop_verify(decision: str, error: Exception) -> None:
             meta["complete"] = False
             meta["stop_reason"] = decision
-            append_stop(entry, decision, error)
+            record_stop(decision, error)
             raise V2DiffCampaignError(f"STOP: D.3c verify {decision}: {error}") from error
 
         pairs: list[d3c.VerifyPair] = []
@@ -563,18 +620,17 @@ def run_v2_diff_campaign(
             for role in ("candidate", "incumbent"):
                 run_id = f"{step_tag}_verify_{'c' if role == 'candidate' else 'i'}{pair_index}"
                 try:
-                    prepared.verify()
-                    result = runner_factory(spec, source_dir, runs, frozen_pin=frozen_pin,
-                                            protect_paths=(kit_dir,)).run(
-                        run_id, limits, train_seed=seed, split_seed=seed,
+                    verify_bindings(prepared, promoted)
+                    result = execute_runner(
+                        run_id, source_snapshot, train_seed=seed, split_seed=seed,
                         diff_text=diff_text if role == "candidate" else None,
                         evaluated=None, register_evaluated=False, keep_code_snapshot=False,
                         interpreter=interpreter, expected_incumbent_state=expected_state[0])
                 except d3c.D3CContractError as error:
-                    append_stop(entry, "stop_controller_contract", error)
+                    record_stop("stop_controller_contract", error)
                     raise
                 except IntegrityError as error:
-                    append_stop(entry, "stop_integrity", error)
+                    record_stop("stop_integrity", error)
                     raise
                 record = manager_view(result.record)
                 record.update(verify_role=role, verify_pair=pair_index, verify_seed=seed,
@@ -587,7 +643,7 @@ def run_v2_diff_campaign(
                     try:
                         record_gate(result.record)
                     except Exception as error:
-                        append_stop(entry, "stop_unisolated", error)
+                        record_stop("stop_unisolated", error)
                         raise V2DiffCampaignError(f"STOP: verify run {run_id} failed the record gate: {error}") from error
                 if not result.record.get("executed") or result.outcome is None:
                     stop_verify("stop_verify_incomplete", d3c.D3CContractError(f"verify run {run_id} did not execute"))
@@ -606,12 +662,24 @@ def run_v2_diff_campaign(
                                   candidate_value=candidate_value, incumbent_value=incumbent_value, delta=delta)
             pairs.append(pair)
             meta["pairs"].append(pair.to_dict())
+        try:
+            verify_bindings(prepared, promoted)
+        except Exception as error:
+            record_stop("stop_controller_contract", error)
+            raise
         completed = d3c.VerifyResult(r=d3c.VERIFY_R, seeds=declared_verify_seeds, pairs=tuple(pairs),
                                      planned_runs=tuple(planned), charged_worker_runs=d3c.VERIFY_WORKER_RUNS)
         meta["complete"] = True
         return completed
 
     base_entry: dict[str, Any] = {"schema": LEDGER_SCHEMA, "step": 0, "runs": []}
+    if controller is not None:
+        try:
+            expected_incumbent_tree = d3c.pin_tree(kit_dir)
+            expected_incumbent_tree.verify()
+        except Exception as error:
+            append_stop(base_entry, "stop_controller_contract", error)
+            raise
     base_outcome, base_result = run_with_retries("s000_baseline", None, base_entry)
     base_entry.pop("decision_hint", None)
     if base_outcome is None or base_outcome.kind != OK:
@@ -622,12 +690,28 @@ def run_v2_diff_campaign(
                                   "against a missing incumbent value")
     best, incumbent_dir = base_outcome.value, base_result.code_dir
     expected_state[0] = base_result.record["code_state_raw_sha256"]
+    if controller is not None:
+        try:
+            expected_incumbent_tree = d3c.pin_tree(base_result.code_dir)
+        except Exception as error:
+            append_stop(base_entry, "stop_controller_contract", error)
+            raise
     base_entry.update(decision="baseline", final_outcome=base_outcome.to_dict(),
                       incumbent_after=str(incumbent_dir), best_after=best)
+    if expected_incumbent_tree is not None:
+        base_entry["incumbent_tree_sha256"] = expected_incumbent_tree.sha256
     append(base_entry)
 
     for step in range(1, budget + 1):
         if controller is not None:
+            try:
+                expected_incumbent_tree.verify()
+            except Exception as error:
+                pre_entry = {"schema": LEDGER_SCHEMA, "step": step, "runs": [],
+                             "expected_incumbent_tree_sha256": expected_incumbent_tree.sha256,
+                             "control": {"schema": d3c.D3C_CONTROL_SCHEMA, "e1": None, "e2": []}}
+                append_stop(pre_entry, "stop_controller_contract", error)
+                raise
             llm_calls_used += 1  # the manager call is charged before E1, including an E1 skip
         try:
             proposal, call = manager.propose(spec, incumbent_dir, history, step)
@@ -665,14 +749,17 @@ def run_v2_diff_campaign(
                 else:
                     entry["decision"] = "discarded"
             else:
-                assert keep_rule is not None
+                assert keep_rule is not None and expected_incumbent_tree is not None
+                entry["expected_incumbent_tree_sha256"] = expected_incumbent_tree.sha256
                 entry["control"] = {"schema": d3c.D3C_CONTROL_SCHEMA, "e1": None, "e2": []}
                 try:
                     prepared = d3c.prepare_e1(
                         spec=spec, incumbent_dir=incumbent_dir, runs_root=runs, step_tag=f"s{step:03d}",
                         proposal=proposal, diff_text=recount.text, history=history, best=best,
                         budget=budget_view(step), evaluated=evaluated, frozen_pin=frozen_pin,
-                        expected_incumbent_state=expected_state[0], interpreter=interpreter)
+                        expected_incumbent_state=expected_state[0],
+                        expected_incumbent_tree_sha256=expected_incumbent_tree.sha256,
+                        interpreter=interpreter)
                 except Exception as error:
                     stop_controller(entry, error)
                 e1_context = prepared.context
@@ -683,7 +770,13 @@ def run_v2_diff_campaign(
                 entry["diff_application"] = d3c.thaw_json(e1_context.diff_application)
                 e1_decision = ask_controller(entry, controller.decide_e1, e1_context, d3c.validate_e1_decision,
                                              prepared=prepared)
-                entry["control"]["e1"] = e1_decision.to_dict()
+                accepted_e1_decision = d3c.D3CDecision(
+                    action=e1_decision.action, worker_runs=e1_decision.worker_runs,
+                    llm_calls=e1_decision.llm_calls, forecast=d3c.thaw_json(e1_decision.forecast),
+                    detail=d3c.thaw_json(e1_decision.detail),
+                    controller_version=e1_decision.controller_version, input_hash=e1_decision.input_hash)
+                accepted_e1_decision_hash = accepted_e1_decision.payload_hash()
+                entry["control"]["e1"] = accepted_e1_decision.to_dict()
                 if e1_decision.action == "skip":
                     entry["decision"] = "skipped"
                 else:
@@ -691,8 +784,28 @@ def run_v2_diff_campaign(
                         prepared.verify()
                     except Exception as error:
                         stop_controller(entry, error)
-                    outcome, result = run_with_retries(f"s{step:03d}", recount.text, entry,
-                                                       source_dir=prepared.incumbent_snapshot.path)
+                    try:
+                        outcome, result = run_with_retries(f"s{step:03d}", recount.text, entry,
+                                                           source_snapshot=prepared.incumbent_snapshot)
+                    except d3c.D3CContractError as error:
+                        stop_controller(entry, error)
+                    try:
+                        prepared.verify()
+                    except Exception as error:
+                        stop_controller(entry, error)
+                    promoted: d3c.TreeSnapshot | None = None
+                    if outcome is not None:
+                        try:
+                            if result.code_dir is None:
+                                raise d3c.D3CContractError("executed proposal has no promoted code snapshot")
+                            promoted = d3c.pin_tree(result.code_dir)
+                            if promoted.sha256 != prepared.candidate_snapshot.sha256:
+                                raise d3c.D3CContractError(
+                                    "promoted candidate complete-tree digest differs from the pinned E1 candidate")
+                            entry["promoted_tree_path"] = str(promoted.path)
+                            entry["promoted_tree_sha256"] = promoted.sha256
+                        except Exception as error:
+                            stop_controller(entry, error)
                     hint = entry.pop("decision_hint")
                     if outcome is not None:
                         entry["final_outcome"] = outcome.to_dict()
@@ -703,27 +816,27 @@ def run_v2_diff_campaign(
                             if outcome.kind == OK and best is not None else None
                         try:
                             e2_context = d3c.E2Context(
-                                epoch="E2", e1=e1_context, e1_decision=e1_decision,
-                                e1_decision_hash=e1_decision.payload_hash(),
+                                epoch="E2", e1=e1_context, e1_decision=accepted_e1_decision,
+                                e1_decision_hash=accepted_e1_decision_hash,
                                 provisional_outcome=outcome.to_dict(), provisional_run=manager_view(result.record),
                                 delta_vs_best=delta, budget=budget_view(step))
                         except Exception as error:
                             stop_controller(entry, error)
                         e2_decision = ask_controller(entry, controller.decide_e2, e2_context,
                                                      lambda decision: d3c.validate_e2_decision(decision),
-                                                     prepared=prepared)
+                                                     prepared=prepared, promoted=promoted)
                         entry["control"]["e2"].append(e2_decision.to_dict())
                         if e2_decision.action == "verify":
                             if outcome.kind != OK:
                                 stop_controller(entry, d3c.D3CContractError(
                                     "verify is infeasible without an ok provisional outcome"))
                             verify_result = run_verify(f"s{step:03d}", recount.text, entry,
-                                                       source_dir=prepared.incumbent_snapshot.path,
-                                                       prepared=prepared)
+                                                       source_snapshot=prepared.incumbent_snapshot,
+                                                       prepared=prepared, promoted=promoted)
                             try:
                                 e2_context = d3c.E2Context(
-                                    epoch="E2", e1=e1_context, e1_decision=e1_decision,
-                                    e1_decision_hash=e1_decision.payload_hash(),
+                                    epoch="E2", e1=e1_context, e1_decision=accepted_e1_decision,
+                                    e1_decision_hash=accepted_e1_decision_hash,
                                     provisional_outcome=outcome.to_dict(), provisional_run=manager_view(result.record),
                                     delta_vs_best=delta, budget=budget_view(step), verify=verify_result)
                             except Exception as error:
@@ -731,7 +844,7 @@ def run_v2_diff_campaign(
                             after_verify = ask_controller(
                                 entry, controller.decide_e2, e2_context,
                                 lambda decision: d3c.validate_e2_decision(decision, after_verify=True),
-                                prepared=prepared)
+                                prepared=prepared, promoted=promoted)
                             entry["control"]["e2"].append(after_verify.to_dict())
                         if hint == "infrastructure_failure_final":
                             entry["decision"] = hint
@@ -739,11 +852,17 @@ def run_v2_diff_campaign(
                             entry["decision"] = "discarded_divergent"
                         elif outcome.kind == OK:
                             keep_decision = ask_controller(entry, keep_rule.decide, e2_context,
-                                                           d3c.validate_keep_decision, prepared=prepared)
+                                                           d3c.validate_keep_decision, prepared=prepared,
+                                                           promoted=promoted)
                             entry["control"]["keep"] = keep_decision.to_dict()
                             if keep_decision.action == "keep":
+                                try:
+                                    promoted.verify()
+                                except Exception as error:
+                                    stop_controller(entry, error)
                                 best, incumbent_dir = outcome.value, result.code_dir
                                 expected_state[0] = result.record["code_state_raw_sha256"]
+                                expected_incumbent_tree = promoted
                                 entry["decision"] = "kept"
                             else:
                                 entry["decision"] = "discarded"

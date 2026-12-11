@@ -24,9 +24,11 @@ Epochs
 
 Controllers receive recursively frozen JSON and separate incumbent/candidate
 snapshots, never the live run incumbent.  The campaign pins complete tree
-manifests (including uncovered files, new files, modes and symlink targets) and
-verifies the live tree and both snapshots before and after every callback.  A
-mutation is a contract STOP before another worker can consume it.
+manifests (including uncovered files, new files and modes) and verifies the
+live tree and both snapshots before and after every callback.  Escaping
+symlinks and hardlinked regular files are refused, so a snapshot cannot retain
+a writable external alias.  A mutation is a contract STOP before another
+worker can consume it.
 
 The campaign owns all transitions, accounting and ledger writes.  Controllers
 only return decisions.  ``worker_runs`` on a decision is the required charge
@@ -313,6 +315,8 @@ class VerifyResult:
     charged_worker_runs: int = VERIFY_WORKER_RUNS
 
     def __post_init__(self) -> None:
+        if not isinstance(self.seeds, (list, tuple)):
+            raise D3CContractError("VerifyResult seeds must be an ordered list/tuple")
         if type(self.r) is not int or self.r != VERIFY_R or len(self.seeds) != VERIFY_R or len(self.pairs) != VERIFY_R:
             raise D3CContractError(f"verify requires exactly r={VERIFY_R} seed pairs")
         seeds = tuple(_nonnegative_int(seed, "verify seed") for seed in self.seeds)
@@ -477,18 +481,27 @@ def _tree_manifest(root: Path) -> dict[str, Any]:
     root = Path(root)
     if not root.is_dir():
         raise D3CContractError(f"tree snapshot root is missing: {root}")
+    root_resolved = root.resolve()
     manifest: dict[str, Any] = {}
 
     def visit(path: Path, relative: str) -> None:
         info = path.lstat()
         mode = stat.S_IMODE(info.st_mode)
         if stat.S_ISLNK(info.st_mode):
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise D3CContractError(f"unresolvable symlink in tree snapshot: {path}") from error
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                raise D3CContractError(f"escaping symlink is not allowed in a pinned tree: {path} -> {resolved}")
             manifest[relative] = {"kind": "symlink", "target": os.readlink(path), "mode": mode}
         elif stat.S_ISDIR(info.st_mode):
             manifest[relative] = {"kind": "dir", "mode": mode}
             for name in sorted(os.listdir(path)):
                 visit(path / name, f"{relative}/{name}" if relative else name)
         elif stat.S_ISREG(info.st_mode):
+            if info.st_nlink > 1:
+                raise D3CContractError(f"hardlinked files are not allowed in a pinned tree: {path}")
             digest = hashlib.sha256()
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -522,9 +535,26 @@ class TreeSnapshot:
             raise D3CContractError("tree snapshot digest does not match its manifest")
 
     def verify(self) -> None:
-        current = _tree_manifest(self.path)
+        try:
+            current = _tree_manifest(self.path)
+        except D3CContractError:
+            raise
+        except Exception as error:
+            raise D3CContractError(f"tree snapshot verification failed: {self.path}: {error}") from error
         if _tree_digest(current) != self.sha256:
             raise D3CContractError(f"tree snapshot tampered: {self.path}")
+
+
+def pin_tree(path: str | Path) -> TreeSnapshot:
+    """Harness-side helper: pin a complete tree and return its verified binding."""
+    root = Path(path)
+    try:
+        manifest = _tree_manifest(root)
+    except D3CContractError:
+        raise
+    except Exception as error:
+        raise D3CContractError(f"could not pin tree {root}: {type(error).__name__}: {error}") from error
+    return TreeSnapshot(root, manifest, _tree_digest(manifest))
 
 
 @dataclass(frozen=True)
@@ -556,6 +586,7 @@ def prepare_e1(
     evaluated: EvaluatedStates,
     frozen_pin: Mapping[str, str],
     expected_incumbent_state: str | None,
+    expected_incumbent_tree_sha256: str,
     interpreter: str,
 ) -> PreparedE1:
     """Create pinned incumbent/candidate snapshots and apply-check without a worker run.
@@ -571,8 +602,15 @@ def prepare_e1(
     work = preflight_dir / "work"
     candidate_snapshot_path = preflight_dir / "candidate"
     try:
+        if not isinstance(expected_incumbent_tree_sha256, str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_incumbent_tree_sha256):
+            raise D3CContractError("E1 preflight is missing the expected complete-tree incumbent digest")
+        live = pin_tree(incumbent_dir)
+        if live.sha256 != expected_incumbent_tree_sha256:
+            raise D3CContractError("live incumbent complete-tree digest changed before E1")
         preflight_dir.mkdir()
         shutil.copytree(incumbent_dir, incumbent_snapshot_path, symlinks=True)
+        live.verify()
         if isolation.frozen_file_hashes(incumbent_snapshot_path, spec.frozen_paths) != dict(frozen_pin):
             raise D3CContractError("E1 preflight frozen-file pin differs from the campaign pin")
         _, raw_state = code_state_hashes(incumbent_snapshot_path, spec.to_base_node_spec())
@@ -582,12 +620,8 @@ def prepare_e1(
         application = apply_diff(work, diff_text, spec.to_base_node_spec(), evaluated=evaluated,
                                  allow_new_files=spec.allow_new_files, interpreter=interpreter)
         shutil.copytree(work, candidate_snapshot_path, symlinks=True)
-        live_manifest = _tree_manifest(incumbent_dir)
-        incumbent_manifest = _tree_manifest(incumbent_snapshot_path)
-        candidate_manifest = _tree_manifest(candidate_snapshot_path)
-        live = TreeSnapshot(Path(incumbent_dir), live_manifest, _tree_digest(live_manifest))
-        incumbent = TreeSnapshot(incumbent_snapshot_path, incumbent_manifest, _tree_digest(incumbent_manifest))
-        candidate = TreeSnapshot(candidate_snapshot_path, candidate_manifest, _tree_digest(candidate_manifest))
+        incumbent = pin_tree(incumbent_snapshot_path)
+        candidate = pin_tree(candidate_snapshot_path)
         if live.sha256 != incumbent.sha256:
             raise D3CContractError("E1 incumbent snapshot is not a complete copy of the live incumbent")
     except D3CContractError:

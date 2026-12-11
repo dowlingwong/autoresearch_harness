@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +16,7 @@ from autoresearch.trackg.campaign_v2_diff import V2DiffCampaignError, run_v2_dif
 from autoresearch.trackg.manager_v2_diff import V2DiffManager
 from autoresearch.trackg.node_template import TrackGNodeSpec
 from autoresearch.trackg.outcome import OK, RunOutcome
-from autoresearch.trackg.runner import ResourceLimits, WorkingCopyRunner
+from autoresearch.trackg.runner import ResourceLimits, RunnerError, WorkingCopyRunner
 
 from .fixtures import make_node, spec_mapping
 
@@ -151,7 +153,8 @@ def test_apply_check_e1_execution_e2_order_and_forecast_overrides_strictly_bette
     assert e1.budget.worker_runs_used == 1 and e1.budget.worker_run_cap is None
     assert e1.budget.llm_calls_used == 1 and e1.budget.llm_call_cap is None
     e2 = controller.e2_contexts[0]
-    assert e2.e1 is e1 and e2.e1_decision is controller.e1_decisions[0]
+    assert e2.e1 is e1 and e2.e1_decision is not controller.e1_decisions[0]
+    assert e2.e1_decision.payload_hash() == controller.e1_decisions[0].payload_hash()
     assert e2.forecast == FORECAST and e2.provisional_outcome["value"] == pytest.approx(0.55)
     assert e2.provisional_run["executed"] is True and e2.delta_vs_best == pytest.approx(-0.05)
     assert e2.budget.worker_runs_used == 2
@@ -543,6 +546,255 @@ def test_verify_result_rejects_unbound_plan_and_pair_records():
                               candidate_value=None, incumbent_value=None, delta=None)
     with pytest.raises(d3c.D3CContractError, match="infrastructure outcome"):
         dataclasses.replace(valid, pairs=(bad_pair, valid.pairs[1]))
+
+
+def _promoted_path(context):
+    return context.candidate_path.parent.parent / f"s{context.step:03d}" / "code"
+
+
+def _mutate_uncovered(root, mutation):
+    if mutation == "existing":
+        (root / "config.yaml").write_text("lr: 999\n", encoding="utf-8")
+    else:
+        (root / "sitecustomize.py").write_text("raise RuntimeError('injected')\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("actor", ["e2", "keep"])
+@pytest.mark.parametrize("mutation", ["existing", "new"])
+def test_promoted_runner_snapshot_tamper_stops_before_promotion(tmp_path, actor, mutation):
+    calls, keep = [], KeepRule()
+
+    class PromotedE2Mutator(Controller):
+        def decide_e2(self, context):
+            _mutate_uncovered(_promoted_path(context), mutation)
+            return super().decide_e2(context)
+
+    class PromotedKeepMutator(KeepRule):
+        def decide(self, context):
+            _mutate_uncovered(_promoted_path(context), mutation)
+            return super().decide(context)
+
+    controller = PromotedE2Mutator() if actor == "e2" else Controller()
+    keep = PromotedKeepMutator() if actor == "keep" else keep
+    with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
+        run_campaign(tmp_path, ScriptedChat([reply(lr("0.1", "0.2"))]), calls=calls,
+                     controller=controller, keep_rule=keep, verify_seeds=(41, 42))
+    assert [call["run_id"] for call in calls] == ["s000_baseline", "s001"]
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    stopped = ledger[-1]
+    assert stopped["decision"] == "stop_controller_contract"
+    assert stopped["promoted_tree_sha256"] and stopped["e1_candidate_tree_sha256"]
+    assert stopped["incumbent_after"].endswith("s000_baseline/code")
+    assert stopped["control"]["e1"]["forecast"] == FORECAST
+
+
+@pytest.mark.parametrize("mutation", ["existing", "new"])
+def test_tamper_after_keep_before_next_e1_is_refused(tmp_path, mutation):
+    class TamperingChat:
+        def __init__(self):
+            self.payloads = []
+
+        def __call__(self, payload):
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                return reply(lr("0.1", "0.2")), {}
+            _mutate_uncovered(tmp_path / "runs" / "s001" / "code", mutation)
+            return reply(lr("0.2", "0.3")), {}
+
+    controller = Controller()
+    with pytest.raises(d3c.D3CContractError, match="live incumbent complete-tree digest changed before E1"):
+        run_v2_diff_campaign(
+            spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(TamperingChat(), "fixture"),
+            LIMITS, 2, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
+            runner_factory=recording_factory([]), controller=controller, keep_rule=KeepRule(),
+            verify_seeds=(41, 42))
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    assert [entry["decision"] for entry in ledger] == ["baseline", "kept", "stop_controller_contract"]
+    assert ledger[1]["promoted_tree_sha256"] == ledger[2]["expected_incumbent_tree_sha256"]
+    assert not (tmp_path / "runs" / "s002").exists()
+    assert len(controller.e1_contexts) == 1
+
+
+def test_baseline_promoted_tree_tamper_before_first_e1_is_refused(tmp_path):
+    class TamperingChat:
+        def __call__(self, payload):
+            _mutate_uncovered(tmp_path / "runs" / "s000_baseline" / "code", "new")
+            return reply(lr("0.1", "0.2")), {}
+
+    controller = Controller()
+    with pytest.raises(d3c.D3CContractError, match="live incumbent complete-tree digest changed before E1"):
+        run_v2_diff_campaign(
+            spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(TamperingChat(), "fixture"),
+            LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
+            runner_factory=recording_factory([]), controller=controller, keep_rule=KeepRule(),
+            verify_seeds=(41, 42))
+    assert controller.e1_contexts == []
+    assert not (tmp_path / "runs" / "s001").exists()
+
+
+def test_accepted_e1_decision_is_anchored_against_retained_object_mutation(tmp_path):
+    class MutatingRunner(WorkingCopyRunner):
+        def run(self, run_id, limits, **kwargs):
+            result = super().run(run_id, limits, **kwargs)
+            if run_id == "s001":
+                object.__setattr__(controller.e1_decisions[0], "forecast", {"mu": 999.0})
+            return result
+
+    controller, keep = Controller(), KeepRule()
+    entries = run_v2_diff_campaign(
+        spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+        LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test", runner_factory=MutatingRunner,
+        controller=controller, keep_rule=keep, verify_seeds=(41, 42))
+    assert controller.e1_decisions[0].forecast == {"mu": 999.0}
+    assert controller.e2_contexts[0].forecast == FORECAST
+    assert keep.contexts[0].forecast == FORECAST
+    assert entries[1]["control"]["e1"]["forecast"] == FORECAST
+    assert entries[1]["control"]["e1"]["payload_hash"] == controller.e2_contexts[0].e1_decision_hash
+
+
+def test_pin_tree_refuses_escaping_symlink_and_hardlink(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "data.txt").write_text("outside\n", encoding="utf-8")
+    (root / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(d3c.D3CContractError, match="escaping symlink"):
+        d3c.pin_tree(root)
+    (root / "escape").unlink()
+    os.link(outside / "data.txt", root / "hardlink.txt")
+    with pytest.raises(d3c.D3CContractError, match="hardlinked"):
+        d3c.pin_tree(root)
+
+
+def test_external_data_symlink_is_refused_before_baseline_worker(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    outside.mkdir()
+    (outside / "train.csv").write_text("x,y\n1,0\n", encoding="utf-8")
+    shutil.rmtree(node / "data")
+    (node / "data").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(d3c.D3CContractError, match="escaping symlink"):
+        run_v2_diff_campaign(
+            spec(), node, tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+            LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
+            runner_factory=recording_factory([]), controller=Controller(), keep_rule=KeepRule(),
+            verify_seeds=(41, 42))
+    assert not (tmp_path / "runs" / "s000_baseline").exists()
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    assert ledger[-1]["decision"] == "stop_controller_contract"
+
+
+def test_e1_added_escaping_symlink_stops_before_candidate_worker(tmp_path):
+    calls = []
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    class SymlinkController(Controller):
+        def decide_e1(self, context):
+            (context.incumbent_path / "escape").symlink_to(outside, target_is_directory=True)
+            return super().decide_e1(context)
+
+    with pytest.raises(d3c.D3CContractError, match="escaping symlink"):
+        run_campaign(tmp_path, ScriptedChat([reply(lr("0.1", "0.2"))]), calls=calls,
+                     controller=SymlinkController(), keep_rule=KeepRule(), verify_seeds=(41, 42))
+    assert [call["run_id"] for call in calls] == ["s000_baseline"]
+
+
+def test_source_snapshot_is_reverified_after_private_copy_and_run(tmp_path):
+    calls = []
+    source = tmp_path / "runs" / "s001_e1" / "incumbent"
+
+    class SourceMutatingRunner(WorkingCopyRunner):
+        def run(self, run_id, limits, **kwargs):
+            calls.append(run_id)
+            result = super().run(run_id, limits, **kwargs)
+            if run_id == "s001":
+                _mutate_uncovered(source, "new")
+            return result
+
+    with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
+        run_v2_diff_campaign(
+            spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+            LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test", runner_factory=SourceMutatingRunner,
+            controller=Controller(), keep_rule=KeepRule(), verify_seeds=(41, 42))
+    assert calls == ["s000_baseline", "s001"]
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    assert ledger[-1]["decision"] == "stop_controller_contract"
+    assert ledger[-1]["control"]["e1"]["forecast"] == FORECAST
+
+
+@pytest.mark.parametrize("error_type", [OSError, RunnerError])
+def test_verify_unexpected_worker_exception_writes_one_complete_stop(tmp_path, error_type):
+    class ExplodingRunner(WorkingCopyRunner):
+        def run(self, run_id, limits, **kwargs):
+            if "_verify_" in run_id:
+                raise error_type("synthetic verify failure")
+            return super().run(run_id, limits, **kwargs)
+
+    with pytest.raises(d3c.D3CContractError, match="pinned runner copy/run failed"):
+        run_v2_diff_campaign(
+            spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+            LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test", runner_factory=ExplodingRunner,
+            controller=Controller(e2_actions=("verify", "continue")), keep_rule=KeepRule(),
+            verify_seeds=(41, 42))
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    assert [entry["decision"] for entry in ledger] == ["baseline", "stop_controller_contract"]
+    stopped = ledger[-1]
+    for key in ("manager_call", "proposal", "diff_recount", "diff_application", "promoted_tree_sha256",
+                "control", "verify", "budget"):
+        assert key in stopped, key
+    assert stopped["control"]["e1"]["forecast"] == FORECAST
+    assert stopped["control"]["e2"][-1]["action"] == "verify"
+    assert stopped["budget"]["worker_runs_used"] == 2
+    assert stopped["verify"]["charged_worker_runs"] == 0
+
+
+def test_nested_snapshot_deletion_is_normalized_and_stops_completely(tmp_path):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_root.mkdir()
+    (snapshot_root / "nested").mkdir()
+    (snapshot_root / "nested" / "file.txt").write_text("x\n", encoding="utf-8")
+    snapshot = d3c.pin_tree(snapshot_root)
+    (snapshot_root / "nested" / "file.txt").unlink()
+    with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
+        snapshot.verify()
+
+    class DeletingE2(Controller):
+        def decide_e2(self, context):
+            (context.candidate_path / "config.yaml").unlink()
+            return super().decide_e2(context)
+
+    with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
+        run_campaign(tmp_path / "campaign", ScriptedChat([reply(lr("0.1", "0.2"))]),
+                     controller=DeletingE2(e2_actions=("verify", "continue")), keep_rule=KeepRule(),
+                     verify_seeds=(41, 42))
+    ledger = [json.loads(line) for line in (tmp_path / "campaign" / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    assert ledger[-1]["decision"] == "stop_controller_contract"
+    assert ledger[-1]["control"]["e1"]["forecast"] == FORECAST
+    assert ledger[-1]["budget"]["worker_runs_used"] == 2
+
+
+def test_snapshot_oserror_is_normalized(monkeypatch):
+    import tempfile
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        (root / "file.txt").write_text("x\n", encoding="utf-8")
+        snapshot = d3c.pin_tree(root)
+
+        def broken_manifest(_path):
+            raise FileNotFoundError("synthetic nested disappearance")
+
+        monkeypatch.setattr(d3c, "_tree_manifest", broken_manifest)
+        with pytest.raises(d3c.D3CContractError, match="verification failed"):
+            snapshot.verify()
+
+
+def test_verify_result_rejects_unordered_seed_containers():
+    valid = _sample_verify_result()
+    for seeds in ({41, 42}, {41: "a", 42: "b"}, (seed for seed in (41, 42))):
+        with pytest.raises(d3c.D3CContractError, match="ordered list/tuple"):
+            dataclasses.replace(valid, seeds=seeds)
 
 
 def test_new_controller_module_stays_out_of_noise_floor_import_closure():
