@@ -22,8 +22,10 @@ Epochs
   that same E2 context.  The legacy strictly-better rule is not consulted when
   this injectable path is in use.
 
-Controllers receive recursively frozen JSON and separate incumbent/candidate
-snapshots, never the live run incumbent.  The campaign pins complete tree
+Controllers are trusted in-process callbacks, not an OS sandbox against a
+deliberately spawned mutator or worker self-tampering.  Each callback receives a
+fresh clone of recursively frozen JSON and separate incumbent/candidate
+snapshots, never the live run incumbent or a private canonical context.  The campaign pins complete tree
 manifests (including uncovered files, new files and modes) and verifies the
 live tree and both snapshots before and after every callback.  Escaping
 symlinks and hardlinked regular files are refused, so a snapshot cannot retain
@@ -431,6 +433,76 @@ class E2Context:
 
     def input_hash(self) -> str:
         return _canonical_hash(self.to_record())
+
+
+def clone_budget(budget: D3CBudget) -> D3CBudget:
+    if not isinstance(budget, D3CBudget):
+        raise D3CContractError("clone_budget needs a D3CBudget")
+    return D3CBudget(**budget.to_dict())
+
+
+def clone_decision(decision: D3CDecision) -> D3CDecision:
+    """Reconstruct a fresh private decision, including fresh nested JSON."""
+    if not isinstance(decision, D3CDecision):
+        raise D3CContractError("clone_decision needs a D3CDecision")
+    return D3CDecision(action=decision.action, worker_runs=decision.worker_runs,
+                       llm_calls=decision.llm_calls, forecast=_thaw_json(decision.forecast),
+                       detail=_thaw_json(decision.detail), controller_version=decision.controller_version,
+                       input_hash=decision.input_hash)
+
+
+def clone_verify_pair(pair: VerifyPair) -> VerifyPair:
+    return VerifyPair(seed=pair.seed, candidate=_thaw_json(pair.candidate),
+                      incumbent=_thaw_json(pair.incumbent), candidate_value=pair.candidate_value,
+                      incumbent_value=pair.incumbent_value, delta=pair.delta)
+
+
+def clone_verify_result(result: VerifyResult) -> VerifyResult:
+    """Reconstruct a fresh verify response from private canonical frozen state."""
+    if not isinstance(result, VerifyResult):
+        raise D3CContractError("clone_verify_result needs a VerifyResult")
+    return VerifyResult(r=result.r, seeds=tuple(result.seeds),
+                        pairs=tuple(clone_verify_pair(pair) for pair in result.pairs),
+                        planned_runs=_thaw_json(result.planned_runs),
+                        charged_worker_runs=result.charged_worker_runs)
+
+
+def clone_e1_context(context: E1Context) -> E1Context:
+    """Return a fresh callback-owned E1 object with no shared nested JSON."""
+    if not isinstance(context, E1Context):
+        raise D3CContractError("clone_e1_context needs an E1Context")
+    proposal = DiffProposal(rationale=context.proposal.rationale, summary=context.proposal.summary,
+                            objective=context.proposal.objective, diff=context.proposal.diff,
+                            schema_version=context.proposal.schema_version)
+    return E1Context(epoch="E1", step=context.step, proposal=proposal,
+                     incumbent_path=Path(str(context.incumbent_path)),
+                     candidate_path=Path(str(context.candidate_path)),
+                     incumbent_tree_sha256=context.incumbent_tree_sha256,
+                     candidate_tree_sha256=context.candidate_tree_sha256,
+                     history=_thaw_json(context.history), best=context.best,
+                     diff_application=_thaw_json(context.diff_application), budget=clone_budget(context.budget),
+                     node=_thaw_json(context.node))
+
+
+def clone_e2_context(context: E2Context) -> E2Context:
+    """Return a fresh callback-owned E2 object, including fresh E1/verify state."""
+    if not isinstance(context, E2Context):
+        raise D3CContractError("clone_e2_context needs an E2Context")
+    return E2Context(epoch="E2", e1=clone_e1_context(context.e1),
+                     e1_decision=clone_decision(context.e1_decision), e1_decision_hash=context.e1_decision_hash,
+                     provisional_outcome=_thaw_json(context.provisional_outcome),
+                     provisional_run=_thaw_json(context.provisional_run), delta_vs_best=context.delta_vs_best,
+                     budget=clone_budget(context.budget),
+                     verify=clone_verify_result(context.verify) if context.verify else None)
+
+
+def clone_context(context: E1Context | E2Context) -> E1Context | E2Context:
+    """Dispatch a fresh callback clone without exposing the private canonical object."""
+    if isinstance(context, E1Context):
+        return clone_e1_context(context)
+    if isinstance(context, E2Context):
+        return clone_e2_context(context)
+    raise D3CContractError("clone_context needs an E1Context or E2Context")
 
 
 class D3CController(Protocol):
