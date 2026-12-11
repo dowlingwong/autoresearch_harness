@@ -65,6 +65,17 @@ keep/discard, replacing (not wrapping) the legacy strictly-better comparison.  V
 runs are recorded under their own ``verify`` block, are charged, and are never
 infrastructure-rerun.
 
+**Optional D.3c C2 caps.**  ``worker_run_cap`` and ``llm_call_cap`` must be supplied together (D.3c uses
+:data:`D3C_WORKER_RUN_CAP` = 20 and :data:`D3C_LLM_CALL_CAP` = 80), or both omitted for the legacy path.  The
+existing ``budget`` remains the proposal/trial cap and is non-binding in capped mode; it must be at least the LLM
+cap.  Every executed baseline, proposal, infrastructure retry and verify run costs one worker run.  Every manager
+proposal call (including invalid proposals and E1 skips) costs one LLM call, plus each controller/keep decision's
+reported ``llm_calls``.  A normal capped end writes ``campaign_summary.json`` once and appends one distinct
+``campaign_summary`` ledger line.  ``ended_on`` is exactly ``worker_runs``, ``llm_call_cap`` or
+``no_fundable_candidate``; W takes precedence over the LLM cap, and an unfundable four-run verify ends
+``no_fundable_candidate`` only while both caps still have headroom.  Over-cap states and partial cap pairs are
+refused.  The uncapped path writes no summary and keeps its original ledger shape.
+
 **Hunk-header recount** (R1-G5-DIFF-RECOUNT, option A; :func:`recount_hunk_headers`).  Before a proposal's diff
 goes to the runner, the line counts of its hunk headers are recomputed from the hunk bodies (``git apply
 --recount`` semantics, with the differences listed in that function).  Only the counts in ``@@`` lines of a
@@ -96,6 +107,11 @@ from autoresearch.trackg.runner import IntegrityError, ResourceLimits, WorkingCo
 from autoresearch.trackg.selection import manager_view
 
 LEDGER_SCHEMA = "trackg_v2_diff_campaign_ledger/v1"
+CAMPAIGN_SUMMARY_SCHEMA = "trackg_v2_diff_campaign_summary/v1"
+CAMPAIGN_SUMMARY_DECISION = "campaign_summary"
+ENDED_ON = ("worker_runs", "llm_call_cap", "no_fundable_candidate")
+D3C_WORKER_RUN_CAP = 20
+D3C_LLM_CALL_CAP = 80
 TIMEOUT_REASON = "timeout"
 TIMEOUT_REPEATED = "timeout_repeated"
 
@@ -381,6 +397,8 @@ def run_v2_diff_campaign(
     controller: d3c.D3CController | None = None,
     keep_rule: d3c.D3CKeepRule | None = None,
     verify_seeds: Sequence[int] | None = None,
+    worker_run_cap: int | None = None,
+    llm_call_cap: int | None = None,
 ) -> list[dict[str, Any]]:
     if enable_v2_diff is not True:
         raise V2DiffCampaignError("the v2-diff campaign path is off: pass enable_v2_diff=True explicitly")
@@ -389,6 +407,13 @@ def run_v2_diff_campaign(
                                   "on it needs an explicit unisolated_reason (never for T1 label runs or RL)")
     if type(budget) is not int or budget < 1:
         raise V2DiffCampaignError("budget must be a positive integer")
+    if (worker_run_cap is None) != (llm_call_cap is None):
+        raise V2DiffCampaignError("worker_run_cap and llm_call_cap must be configured together")
+    for value, name in ((worker_run_cap, "worker_run_cap"), (llm_call_cap, "llm_call_cap")):
+        if value is not None and (type(value) is not int or value < 1):
+            raise V2DiffCampaignError(f"{name} must be a positive integer")
+    if llm_call_cap is not None and budget < llm_call_cap:
+        raise V2DiffCampaignError("budget (the proposal/trial cap) must be >= llm_call_cap when capped")
     if type(timeout_cap) is not int or timeout_cap < 1 or type(max_infra_reruns) is not int or max_infra_reruns < 0:
         raise V2DiffCampaignError("timeout_cap must be >= 1 and max_infra_reruns >= 0")
     if (controller is None) != (keep_rule is None):
@@ -403,10 +428,12 @@ def run_v2_diff_campaign(
         if not callable(getattr(keep_rule, "decide", None)):
             raise V2DiffCampaignError("the D.3c keep rule must implement decide")
         declared_verify_seeds = d3c.validate_verify_seeds(verify_seeds)
+    capped = worker_run_cap is not None
     runs = Path(runs_root).resolve()
     runs.mkdir(parents=True, exist_ok=False)
     ledger = runs / "campaign_ledger.jsonl"
     ledger.touch(exist_ok=False)
+    summary_path = runs / "campaign_summary.json"
     evaluated = EvaluatedStates()
     timeouts: dict[str, int] = {}
     kit_dir = Path(node_dir).resolve()
@@ -416,13 +443,13 @@ def run_v2_diff_campaign(
     expected_state: list[str | None] = [None]   # the incumbent's raw code state after a kept step
     history: list[dict[str, Any]] = []
     entries: list[dict[str, Any]] = []
-    # C1 reports accounting for C2; it does not enforce worker/LLM caps.  The
-    # counters are maintained only on the injectable path so the no-controller
-    # loop keeps its original behaviour and ledger shape.
+    # Counters are harness-owned.  They are visible through D3CBudget on the
+    # controller path and enforce the optional C2 caps on either path.
     worker_runs_used = 0
     llm_calls_used = 0
     best: float | None = None
     expected_incumbent_tree: d3c.TreeSnapshot | None = None
+    proposal_calls_used = 0
 
     def append(entry: dict[str, Any]) -> None:
         stored = copy.deepcopy(entry) if controller is not None else entry
@@ -438,9 +465,66 @@ def run_v2_diff_campaign(
         return d3c.D3CBudget(proposal_cap=budget, proposal_calls_used=step,
                              proposal_calls_remaining=budget - step, trial_cap=budget,
                              trials_used=step, trials_remaining=budget - step,
-                             worker_run_cap=None, worker_runs_used=worker_runs_used,
-                             worker_runs_remaining=None, llm_call_cap=None,
-                             llm_calls_used=llm_calls_used, llm_calls_remaining=None)
+                             worker_run_cap=worker_run_cap, worker_runs_used=worker_runs_used,
+                             worker_runs_remaining=None if worker_run_cap is None else worker_run_cap - worker_runs_used,
+                             llm_call_cap=llm_call_cap, llm_calls_used=llm_calls_used,
+                             llm_calls_remaining=None if llm_call_cap is None else llm_call_cap - llm_calls_used)
+
+    def refuse_over_cap(entry: dict[str, Any] | None, message: str,
+                        decision: d3c.D3CDecision | None = None) -> None:
+        error = V2DiffCampaignError(f"STOP: D.3c cap exceeded: {message}")
+        record: dict[str, Any] = {"schema": LEDGER_SCHEMA, "step": entry.get("step") if entry else proposal_calls_used,
+                                  "decision": "stop_over_cap", "error": str(error),
+                                  "worker_runs": worker_runs_used, "llm_calls": llm_calls_used,
+                                  "worker_run_cap": worker_run_cap, "llm_call_cap": llm_call_cap}
+        if entry is not None:
+            record.update(runs=entry.get("runs", []), control=entry.get("control"), verify=entry.get("verify"),
+                          incumbent_after=str(incumbent_dir), best_after=best)
+        if decision is not None:
+            record["controller_decision"] = decision.to_dict()
+        append(record)
+        raise error
+
+    def termination_reason(*, unfundable: bool = False) -> str | None:
+        if not capped:
+            return None
+        if worker_runs_used > worker_run_cap or llm_calls_used > llm_call_cap:  # type: ignore[operator]
+            refuse_over_cap(None, f"worker_runs={worker_runs_used}/{worker_run_cap}, "
+                                  f"llm_calls={llm_calls_used}/{llm_call_cap}")
+        if worker_runs_used == worker_run_cap:
+            return "worker_runs"
+        if llm_calls_used == llm_call_cap:
+            return "llm_call_cap"
+        if unfundable:
+            return "no_fundable_candidate"
+        return None
+
+    def finish(entry: dict[str, Any] | None = None, *, unfundable: bool = False,
+               decision: str | None = None) -> list[dict[str, Any]]:
+        """Write the one capped-campaign summary and its distinct ledger line."""
+        ended_on = termination_reason(unfundable=unfundable)
+        if ended_on not in ENDED_ON:
+            raise V2DiffCampaignError("STOP: a capped campaign cannot finish below both caps without an unfundable step")
+        if entry is not None:
+            if decision is not None:
+                entry["decision"] = decision
+            entry["incumbent_after"], entry["best_after"] = str(incumbent_dir), best
+            append(entry)
+        summary = {"schema": CAMPAIGN_SUMMARY_SCHEMA,
+                   "worker_run_cap": worker_run_cap, "worker_runs": worker_runs_used,
+                   "worker_runs_remaining": worker_run_cap - worker_runs_used,  # type: ignore[operator]
+                   "llm_call_cap": llm_call_cap, "llm_calls": llm_calls_used,
+                   "llm_calls_remaining": llm_call_cap - llm_calls_used,  # type: ignore[operator]
+                   "proposal_cap": budget, "proposals": proposal_calls_used,
+                   "ended_on": ended_on, "incumbent": str(incumbent_dir), "best": best}
+        # ``x`` is the write-once guard; runs_root itself is new for every campaign.
+        with summary_path.open("x", encoding="utf-8") as handle:
+            json.dump(summary, handle, sort_keys=True, indent=2, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+        append({"schema": LEDGER_SCHEMA, "step": proposal_calls_used,
+                "decision": CAMPAIGN_SUMMARY_DECISION, "summary": summary})
+        return entries
 
     def verify_bindings(prepared: d3c.PreparedE1 | None, promoted: d3c.TreeSnapshot | None) -> None:
         if prepared is not None:
@@ -488,6 +572,9 @@ def run_v2_diff_campaign(
                 error = verify_error
             stop_controller(entry, error)
         llm_calls_used += decision.llm_calls
+        if capped and llm_calls_used > llm_call_cap:  # type: ignore[operator]
+            refuse_over_cap(entry, f"controller-reported llm_calls={decision.llm_calls} bring usage to "
+                                  f"{llm_calls_used}/{llm_call_cap}", decision)
         return decision
 
     def execute_runner(run_id: str, source_snapshot: d3c.TreeSnapshot | None,
@@ -525,28 +612,36 @@ def run_v2_diff_campaign(
                          source_snapshot: d3c.TreeSnapshot | None = None) -> Any:
         """Run (and rerun) one code state; returns the final outcome or None if the diff was not run.
 
-        Sets entry["decision_hint"]: "not_run_<status>", "timeout_repeated", "infrastructure_failure_final" or "ran"."""
+        Sets entry["decision_hint"]: "not_run_<status>", "timeout_repeated", "infrastructure_failure_final",
+        "worker_runs" (the cap refused another attempt) or "ran"."""
         nonlocal worker_runs_used
         attempt, reruns_other = 0, 0
         while True:
+            if capped and worker_runs_used >= worker_run_cap:  # type: ignore[operator]
+                if worker_runs_used > worker_run_cap:  # type: ignore[operator]
+                    refuse_over_cap(entry, f"worker_runs={worker_runs_used}/{worker_run_cap}")
+                entry["decision_hint"] = "worker_runs"
+                return None, None
             run_id = step_tag + (f"_r{attempt}" if attempt else "")
 
             def capture_result(result: Any) -> None:
                 nonlocal worker_runs_used
                 entry["runs"].append(manager_view(result.record))
-                if controller is not None and result.record.get("executed"):
+                if result.record.get("executed"):
                     worker_runs_used += 1
+                    if capped and worker_runs_used > worker_run_cap:  # type: ignore[operator]
+                        refuse_over_cap(entry, f"worker_runs={worker_runs_used}/{worker_run_cap}")
 
             try:
                 result = execute_runner(
-                    run_id, source_snapshot, on_result=capture_result if controller is not None else None,
+                    run_id, source_snapshot, on_result=capture_result if controller is not None or capped else None,
                     train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
                     evaluated=evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
             except IntegrityError as error:
                 append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_integrity",
                         "error": str(error), "runs": entry["runs"], "incumbent_after": str(incumbent_dir)})
                 raise
-            if controller is None:
+            if controller is None and not capped:
                 entry["runs"].append(manager_view(result.record))
             if record_gate is not None and result.record.get("executed"):
                 try:
@@ -650,6 +745,8 @@ def run_v2_diff_campaign(
                     if result.record.get("executed"):
                         worker_runs_used += 1
                         meta["charged_worker_runs"] += 1
+                        if capped and worker_runs_used > worker_run_cap:  # type: ignore[operator]
+                            refuse_over_cap(entry, f"worker_runs={worker_runs_used}/{worker_run_cap}")
 
                 try:
                     verify_bindings(prepared, promoted)
@@ -698,6 +795,7 @@ def run_v2_diff_campaign(
         meta["complete"] = True
         return completed
 
+    best: float | None = None
     base_entry: dict[str, Any] = {"schema": LEDGER_SCHEMA, "step": 0, "runs": []}
     if controller is not None:
         try:
@@ -707,7 +805,11 @@ def run_v2_diff_campaign(
             append_stop(base_entry, "stop_controller_contract", error)
             raise
     base_outcome, base_result = run_with_retries("s000_baseline", None, base_entry)
-    base_entry.pop("decision_hint", None)
+    base_hint = base_entry.pop("decision_hint", None)
+    if base_hint == "worker_runs":
+        base_entry.update(decision="worker_runs", incumbent_after=str(incumbent_dir), best_after=None)
+        append(base_entry)
+        return finish()
     if base_outcome is None or base_outcome.kind != OK:
         base_entry.update(decision="baseline_failed", final_outcome=base_outcome.to_dict() if base_outcome else None,
                           incumbent_after=str(incumbent_dir), best_after=None)
@@ -727,8 +829,12 @@ def run_v2_diff_campaign(
     if expected_incumbent_tree is not None:
         base_entry["incumbent_tree_sha256"] = expected_incumbent_tree.sha256
     append(base_entry)
+    if capped and termination_reason() is not None:
+        return finish()
 
     for step in range(1, budget + 1):
+        if capped and termination_reason() is not None:
+            return finish()
         if controller is not None:
             try:
                 expected_incumbent_tree.verify()
@@ -738,7 +844,10 @@ def run_v2_diff_campaign(
                              "control": {"schema": d3c.D3C_CONTROL_SCHEMA, "e1": None, "e2": []}}
                 append_stop(pre_entry, "stop_controller_contract", error)
                 raise
-            llm_calls_used += 1  # the manager call is charged before E1, including an E1 skip
+        proposal_calls_used += 1
+        llm_calls_used += 1  # charged before the call, including invalid proposals and E1 skips
+        if capped and llm_calls_used > llm_call_cap:  # type: ignore[operator]
+            refuse_over_cap(None, f"manager call would bring usage to {llm_calls_used}/{llm_call_cap}")
         try:
             proposal, call = manager.propose(spec, incumbent_dir, history, step)
         except ManagerTransportStop as stop:
@@ -764,7 +873,7 @@ def run_v2_diff_campaign(
                 hint = entry.pop("decision_hint")
                 if outcome is not None:
                     entry["final_outcome"] = outcome.to_dict()
-                if hint.startswith("not_run_") or hint == "infrastructure_failure_final":
+                if hint.startswith("not_run_") or hint in {"infrastructure_failure_final", "worker_runs"}:
                     entry["decision"] = hint
                 elif hint == "timeout_repeated" or outcome.kind == DIVERGENT:
                     entry["decision"] = "discarded_divergent"
@@ -856,6 +965,9 @@ def run_v2_diff_campaign(
                             if outcome.kind != OK:
                                 stop_controller(entry, d3c.D3CContractError(
                                     "verify is infeasible without an ok provisional outcome"))
+                            if capped and worker_run_cap - worker_runs_used < d3c.VERIFY_WORKER_RUNS:  # type: ignore[operator]
+                                reason = termination_reason(unfundable=True)
+                                return finish(entry, unfundable=True, decision=reason)
                             verify_result = run_verify(f"s{step:03d}", recount.text, entry,
                                                        source_snapshot=prepared.incumbent_snapshot,
                                                        prepared=prepared, promoted=promoted)
@@ -898,4 +1010,8 @@ def run_v2_diff_campaign(
         metric = (entry.get("final_outcome") or {}).get("value")
         history.append({"step": step, "summary": summary, "decision": entry["decision"], "metric": metric})
         append(entry)
+        if capped and termination_reason() is not None:
+            return finish()
+    if capped:
+        return finish()
     return entries

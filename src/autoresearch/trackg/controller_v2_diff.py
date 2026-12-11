@@ -34,11 +34,11 @@ worker can consume it.
 
 The campaign owns all transitions, accounting and ledger writes.  Controllers
 only return decisions.  ``worker_runs`` on a decision is the required charge
-(execute = 1, verify = 4, all final/no-run actions = 0); C1 reports it for the
-later budget unit and does not itself enforce a worker-run or LLM-call cap.
-The baseline is a charged worker run, so the first E1 context reports
-``worker_runs_used == 1`` after a successful baseline; C2 preserves this
-convention unless the signed D.3 accounting says otherwise.
+(execute = 1, verify = 4, all final/no-run actions = 0).  C2 enforces the paired
+worker-run and LLM-call caps in the campaign; the baseline is a charged worker
+run, so the first E1 context reports ``worker_runs_used == 1`` after a successful
+baseline.  Every actual execution (including infrastructure retries and verify
+runs) is charged; E1 skips and not-run diffs are not.
 """
 from __future__ import annotations
 
@@ -123,10 +123,10 @@ def _nonnegative_int(value: Any, name: str) -> int:
 class D3CBudget:
     """Budget facts visible at E1/E2.
 
-    ``proposal_cap`` is the existing v2-diff manager-call loop budget.  The
-    trial aliases have the same value in C1.  Worker/LLM caps are ``None`` until
-    C2 supplies them; counters are still maintained so C2 can enforce them
-    without another controller-visible schema change.
+    ``proposal_cap`` is the existing v2-diff proposal/trial cap.  In capped mode
+    it is non-binding and must be at least ``llm_call_cap``.  Worker/LLM caps are
+    supplied together by C2 or are both ``None`` on the legacy uncapped path;
+    used/remaining facts are reported at every E1/E2 call.
     """
 
     proposal_cap: int
@@ -174,6 +174,8 @@ class D3CBudget:
                 raise D3CContractError("llm_calls_used exceeds llm_call_cap")
             if self.llm_calls_remaining != self.llm_call_cap - self.llm_calls_used:
                 raise D3CContractError("llm_calls_remaining is inconsistent")
+        if (self.worker_run_cap is None) != (self.llm_call_cap is None):
+            raise D3CContractError("worker_run_cap and llm_call_cap must be configured together")
 
     def to_dict(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
