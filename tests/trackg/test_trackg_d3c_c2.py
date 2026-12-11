@@ -292,7 +292,7 @@ def test_budget_refuses_partial_cap_pairs_and_accepts_consistent_cap_facts():
 
 def test_not_run_duplicate_costs_no_worker_run_but_does_cost_its_manager_call(tmp_path):
     entries, _, calls = run_capped(
-        tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.1", "0.2"))],
+        tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.2", "0.1"))],
         worker_run_cap=3, llm_call_cap=2, budget=2)
 
     assert [entry["decision"] for entry in entries] == [
