@@ -153,12 +153,14 @@ def test_apply_check_e1_execution_e2_order_and_forecast_overrides_strictly_bette
     assert e1.budget.worker_runs_used == 1 and e1.budget.worker_run_cap is None
     assert e1.budget.llm_calls_used == 1 and e1.budget.llm_call_cap is None
     e2 = controller.e2_contexts[0]
-    assert e2.e1 is e1 and e2.e1_decision is not controller.e1_decisions[0]
+    assert e2.e1 is not e1 and e2.e1.input_hash() == e1.input_hash()
+    assert e2.e1_decision is not controller.e1_decisions[0]
     assert e2.e1_decision.payload_hash() == controller.e1_decisions[0].payload_hash()
     assert e2.forecast == FORECAST and e2.provisional_outcome["value"] == pytest.approx(0.55)
     assert e2.provisional_run["executed"] is True and e2.delta_vs_best == pytest.approx(-0.05)
     assert e2.budget.worker_runs_used == 2
-    assert keep.contexts[0] is e2 and keep.contexts[0].forecast == FORECAST
+    assert keep.contexts[0] is not e2 and keep.contexts[0].input_hash() == e2.input_hash()
+    assert keep.contexts[0].forecast == FORECAST
     assert entries[1]["control"]["keep"]["action"] == "keep"
 
 
@@ -652,6 +654,43 @@ def test_accepted_e1_decision_is_anchored_against_retained_object_mutation(tmp_p
     assert entries[1]["control"]["e1"]["payload_hash"] == controller.e2_contexts[0].e1_decision_hash
 
 
+def test_retained_e1_clone_mutation_between_callbacks_cannot_reach_e2_or_keep(tmp_path):
+    class MutatingRunner(WorkingCopyRunner):
+        def run(self, run_id, limits, **kwargs):
+            result = super().run(run_id, limits, **kwargs)
+            if run_id == "s001":
+                object.__setattr__(controller.e1_contexts[0], "diff_application", {"status": "duplicate"})
+                object.__setattr__(controller.e1_contexts[0], "step", 999)
+            return result
+
+    controller, keep = Controller(), KeepRule()
+    entries = run_v2_diff_campaign(
+        spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+        LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test", runner_factory=MutatingRunner,
+        controller=controller, keep_rule=keep, verify_seeds=(41, 42))
+    assert controller.e1_contexts[0].step == 999
+    assert controller.e2_contexts[0].e1.step == 1
+    assert controller.e2_contexts[0].e1.diff_application["status"] == "applied"
+    assert keep.contexts[0].e1.step == 1
+    assert entries[1]["decision"] == "kept"
+
+
+def test_retained_e2_clone_mutation_cannot_reach_keep_callback(tmp_path):
+    controller = Controller()
+
+    class MutatingKeep(KeepRule):
+        def decide(self, context):
+            object.__setattr__(controller.e2_contexts[0], "provisional_outcome", {"kind": "ok", "value": 999.0})
+            assert context is not controller.e2_contexts[0]
+            assert context.provisional_outcome["value"] == pytest.approx(0.70)
+            return super().decide(context)
+
+    entries = run_campaign(tmp_path, ScriptedChat([reply(lr("0.1", "0.2"))]), controller=controller,
+                           keep_rule=MutatingKeep(), verify_seeds=(41, 42))
+    assert controller.e2_contexts[0].provisional_outcome["value"] == 999.0
+    assert entries[1]["decision"] == "kept"
+
+
 def test_pin_tree_refuses_escaping_symlink_and_hardlink(tmp_path):
     root = tmp_path / "root"
     outside = tmp_path / "outside"
@@ -722,6 +761,37 @@ def test_source_snapshot_is_reverified_after_private_copy_and_run(tmp_path):
     ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
     assert ledger[-1]["decision"] == "stop_controller_contract"
     assert ledger[-1]["control"]["e1"]["forecast"] == FORECAST
+    assert [run["run_id"] for run in ledger[-1]["runs"]] == ["s001"]
+    assert ledger[-1]["runs"][0]["executed"] is True
+    assert ledger[-1]["budget"]["worker_runs_used"] == 2
+
+
+def test_verify_post_run_verification_failure_retains_record_and_charge(tmp_path):
+    source = tmp_path / "runs" / "s001_e1" / "incumbent"
+
+    class SourceMutatingVerifyRunner(WorkingCopyRunner):
+        def run(self, run_id, limits, **kwargs):
+            result = super().run(run_id, limits, **kwargs)
+            if run_id == "s001_verify_c1":
+                _mutate_uncovered(source, "new")
+            return result
+
+    with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
+        run_v2_diff_campaign(
+            spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+            LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
+            runner_factory=SourceMutatingVerifyRunner, controller=Controller(e2_actions=("verify", "continue")),
+            keep_rule=KeepRule(), verify_seeds=(41, 42))
+    ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
+    stopped = ledger[-1]
+    assert stopped["decision"] == "stop_controller_contract"
+    assert stopped["control"]["e1"]["forecast"] == FORECAST
+    assert stopped["control"]["e2"][-1]["action"] == "verify"
+    assert stopped["budget"]["worker_runs_used"] == 3
+    assert stopped["verify"]["charged_worker_runs"] == 1
+    assert [run["run_id"] for run in stopped["verify"]["runs"]] == ["s001_verify_c1"]
+    assert stopped["verify"]["runs"][0]["executed"] is True
+    assert (tmp_path / "runs" / "s001_verify_c1" / "run_record.json").is_file()
 
 
 @pytest.mark.parametrize("error_type", [OSError, RunnerError])
