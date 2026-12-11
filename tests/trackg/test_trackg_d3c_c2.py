@@ -305,6 +305,18 @@ def test_not_run_duplicate_costs_no_worker_run_but_does_cost_its_manager_call(tm
     assert result["proposals"] == 2 and result["ended_on"] == "llm_call_cap"
 
 
+def test_many_transient_controller_entries_are_all_retained(tmp_path):
+    controller = Controller(e1_action="skip")
+    entries, _, _ = run_capped(
+        tmp_path, [reply(lr("0.1", "0.2")) for _ in range(10)],
+        worker_run_cap=20, llm_call_cap=10, budget=10, controller=controller,
+        keep_rule=KeepRule(), verify_seeds=(41, 42))
+    assert [entry["decision"] for entry in entries] == [
+        "baseline", *(["skipped"] * 10), CAMPAIGN_SUMMARY_DECISION]
+    assert [entry["step"] for entry in entries[1:-1]] == list(range(1, 11))
+    assert ledger(tmp_path) == entries
+
+
 def test_uncapped_no_controller_path_has_no_summary_and_keeps_ledger_shape(tmp_path):
     calls = []
     entries = run_v2_diff_campaign(

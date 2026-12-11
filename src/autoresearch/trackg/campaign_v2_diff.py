@@ -450,12 +450,8 @@ def run_v2_diff_campaign(
     best: float | None = None
     expected_incumbent_tree: d3c.TreeSnapshot | None = None
     proposal_calls_used = 0
-    appended_ids: set[int] = set()
 
     def append(entry: dict[str, Any]) -> None:
-        if id(entry) in appended_ids:
-            return
-        appended_ids.add(id(entry))
         stored = copy.deepcopy(entry) if controller is not None else entry
         entries.append(stored)
         with ledger.open("a", encoding="utf-8") as handle:
