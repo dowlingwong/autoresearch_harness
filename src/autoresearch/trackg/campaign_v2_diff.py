@@ -426,6 +426,7 @@ def run_v2_diff_campaign(
     controller: d3c.D3CController | None = None,
     keep_rule: d3c.D3CKeepRule | None = None,
     verify_seeds: Sequence[int] | None = None,
+    verify_seed_provider: Callable[[int, int], Sequence[int]] | None = None,
     worker_run_cap: int | None = None,
     llm_call_cap: int | None = None,
     execute_duplicates: bool = False,
@@ -452,6 +453,15 @@ def run_v2_diff_campaign(
         raise V2DiffCampaignError("execute_duplicates is the A0 no-controller switch")
     if (controller is None) != (keep_rule is None):
         raise V2DiffCampaignError("the D.3c controller and keep rule must be injected together")
+    if verify_seed_provider is not None:
+        if not callable(verify_seed_provider):
+            raise V2DiffCampaignError("verify_seed_provider must be callable")
+        if verify_seeds is not None:
+            raise V2DiffCampaignError("verify_seeds and verify_seed_provider are mutually exclusive")
+        if controller is None:
+            raise V2DiffCampaignError("verify_seed_provider requires the D.3c controller path")
+        if type(train_seed) is not int or train_seed < 0:
+            raise V2DiffCampaignError("verify_seed_provider requires a non-negative integer train_seed")
     if controller is None:
         if verify_seeds is not None:
             raise V2DiffCampaignError("verify_seeds requires the D.3c controller path")
@@ -461,7 +471,8 @@ def run_v2_diff_campaign(
             raise V2DiffCampaignError("the D.3c controller must implement decide_e1 and decide_e2")
         if not callable(getattr(keep_rule, "decide", None)):
             raise V2DiffCampaignError("the D.3c keep rule must implement decide")
-        declared_verify_seeds = d3c.validate_verify_seeds(verify_seeds)
+        declared_verify_seeds = None if verify_seed_provider is not None else d3c.validate_verify_seeds(verify_seeds)
+    used_verify_seeds: set[int] = set()
     capped = worker_run_cap is not None
     runs = Path(runs_root).resolve()
     runs.mkdir(parents=True, exist_ok=False)
@@ -579,6 +590,25 @@ def run_v2_diff_campaign(
             prepared.verify()
         if promoted is not None:
             promoted.verify()
+
+    def seeds_for_verify(call_index: int) -> tuple[int, ...]:
+        """Resolve one verify call's pair, keeping the static path byte-identical."""
+        if verify_seed_provider is None:
+            assert declared_verify_seeds is not None
+            return declared_verify_seeds
+        call_cap = llm_call_cap if llm_call_cap is not None else budget
+        if type(call_index) is not int or not 1 <= call_index <= call_cap:
+            raise d3c.D3CContractError("verify call index is outside the campaign cap")
+        assert train_seed is not None
+        try:
+            provided = verify_seed_provider(train_seed, call_index)
+        except Exception as error:
+            raise d3c.D3CContractError(f"verify seed provider failed: {type(error).__name__}: {error}") from error
+        seeds = d3c.validate_verify_seeds(provided)
+        if any(seed in used_verify_seeds for seed in seeds):
+            raise d3c.D3CContractError("verify seed provider reused a prior call's seed")
+        used_verify_seeds.update(seeds)
+        return seeds
 
     def append_stop(entry: dict[str, Any], decision: str, error: Exception) -> None:
         """Append the complete step once, retaining the full decision chain."""
@@ -759,16 +789,18 @@ def run_v2_diff_campaign(
         records written so far and STOPs the campaign.
         """
         nonlocal worker_runs_used
-        assert declared_verify_seeds is not None
+        call_verify_seeds = seeds_for_verify(proposal_calls_used)
         planned: list[dict[str, Any]] = []
-        for pair_index, seed in enumerate(declared_verify_seeds, start=1):
+        for pair_index, seed in enumerate(call_verify_seeds, start=1):
             planned.append({"run_id": f"{step_tag}_verify_c{pair_index}", "pair_index": pair_index,
                             "seed": seed, "role": "candidate"})
             planned.append({"run_id": f"{step_tag}_verify_i{pair_index}", "pair_index": pair_index,
                             "seed": seed, "role": "incumbent"})
         meta: dict[str, Any] = {"schema": d3c.D3C_VERIFY_SCHEMA, "r": d3c.VERIFY_R,
-                                "seeds": list(declared_verify_seeds), "planned_runs": planned,
+                                "seeds": list(call_verify_seeds), "planned_runs": planned,
                                 "runs": [], "pairs": [], "charged_worker_runs": 0, "complete": False}
+        if verify_seed_provider is not None:
+            meta.update(verify_seed_policy="per_call", verify_call_index=proposal_calls_used)
         entry["verify"] = meta
 
         def stop_verify(decision: str, error: Exception) -> None:
@@ -778,7 +810,7 @@ def run_v2_diff_campaign(
             raise V2DiffCampaignError(f"STOP: D.3c verify {decision}: {error}") from error
 
         pairs: list[d3c.VerifyPair] = []
-        for pair_index, seed in enumerate(declared_verify_seeds, start=1):
+        for pair_index, seed in enumerate(call_verify_seeds, start=1):
             records: dict[str, dict[str, Any]] = {}
             outcomes: dict[str, RunOutcome | None] = {}
             for role in ("candidate", "incumbent"):
@@ -840,7 +872,7 @@ def run_v2_diff_campaign(
         except Exception as error:
             record_stop("stop_controller_contract", error)
             raise
-        completed = d3c.VerifyResult(r=d3c.VERIFY_R, seeds=declared_verify_seeds, pairs=tuple(pairs),
+        completed = d3c.VerifyResult(r=d3c.VERIFY_R, seeds=call_verify_seeds, pairs=tuple(pairs),
                                      planned_runs=tuple(planned), charged_worker_runs=d3c.VERIFY_WORKER_RUNS)
         meta["complete"] = True
         return completed
