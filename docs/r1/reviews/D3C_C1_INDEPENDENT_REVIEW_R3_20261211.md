@@ -62,7 +62,7 @@
     "Deliberate callback/worker mutators against runner work trees or baseline snapshots are outside C1's trusted-adapter boundary and belong to runner/isolation hardening and real-worker smoke.",
     "Escaping symlinks, including external data links, are rejected before the baseline worker; target kits requiring such links need runner-side materialization before D.3c smoke."
   ],
-  "push_performed": false,
+  "push_performed": true,
   "accepted_push_performed": false
 }
 ```
