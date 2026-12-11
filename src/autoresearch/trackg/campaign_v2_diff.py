@@ -53,6 +53,8 @@ Every step appends one line to ``<runs_root>/campaign_ledger.jsonl`` (never over
 fields, the manager call record (prompt hash, seed, raw reply and its hash, usage), every run record of
 the step (``manager_view``: no sealed test metric), the decision and the incumbent after the step.
 
+**D.3c C3 diff rule layer.**  Inert and duplicate diffs record ``rule_noop`` / ``rule_duplicate`` with the decided ``one_line/v1`` skip display.  ``execute_duplicates=True`` is the A0 switch: the unchanged runner writes and executes a detected duplicate, while the campaign retains the first-state registry and records ``action: execute``.  Inert diffs still do not run.  The switch uses a campaign-local ``EvaluatedStates`` wrapper, so ``diff_support``, ``runner`` and ``noise_floor``'s import closure are unchanged.
+
 **Optional D.3c C1 controller path.**  ``controller``, ``keep_rule`` and ``verify_seeds`` are all omitted
 by default, in which case the loop above is behaviourally unchanged.  When injected together, the
 controller sees an :mod:`autoresearch.trackg.controller_v2_diff` E1 context after an uncharged diff
@@ -118,6 +120,33 @@ TIMEOUT_REPEATED = "timeout_repeated"
 
 class V2DiffCampaignError(RuntimeError):
     pass
+
+
+class ExecuteDuplicateStates(EvaluatedStates):
+    """Let the unchanged runner execute a duplicate while retaining its registry.
+
+    ``apply_diff`` asks ``EvaluatedStates.check`` whether to write/run the diff.
+    This wrapper records the real verdict, then clears only the blocking
+    ``duplicate`` flag for that call.  Registration still goes to the shared
+    registry, so later checks keep naming the first evaluated state.  The
+    campaign records the detected rule verdict in its ledger.  Neither
+    ``diff_support`` nor ``runner`` (and therefore ``noise_floor``'s import
+    closure) changes.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_duplicate: dict[str, Any] | None = None
+
+    def check(self, *, normalised_diff_sha256: str | None, code_state_sha256: str | None,
+              incumbent_code_state_sha256: str | None = None) -> dict[str, Any]:
+        verdict = super().check(normalised_diff_sha256=normalised_diff_sha256,
+                                code_state_sha256=code_state_sha256,
+                                incumbent_code_state_sha256=incumbent_code_state_sha256)
+        self.last_duplicate = dict(verdict) if verdict.get("duplicate") else None
+        if self.last_duplicate is not None:
+            verdict = {**verdict, "duplicate": False, "duplicate_executed": True}
+        return verdict
 
 
 # =============================================================================================== hunk-header recount
@@ -399,6 +428,7 @@ def run_v2_diff_campaign(
     verify_seeds: Sequence[int] | None = None,
     worker_run_cap: int | None = None,
     llm_call_cap: int | None = None,
+    execute_duplicates: bool = False,
 ) -> list[dict[str, Any]]:
     if enable_v2_diff is not True:
         raise V2DiffCampaignError("the v2-diff campaign path is off: pass enable_v2_diff=True explicitly")
@@ -416,6 +446,10 @@ def run_v2_diff_campaign(
         raise V2DiffCampaignError("budget (the proposal/trial cap) must be >= llm_call_cap when capped")
     if type(timeout_cap) is not int or timeout_cap < 1 or type(max_infra_reruns) is not int or max_infra_reruns < 0:
         raise V2DiffCampaignError("timeout_cap must be >= 1 and max_infra_reruns >= 0")
+    if type(execute_duplicates) is not bool:
+        raise V2DiffCampaignError("execute_duplicates must be a boolean")
+    if execute_duplicates and controller is not None:
+        raise V2DiffCampaignError("execute_duplicates is the A0 no-controller switch")
     if (controller is None) != (keep_rule is None):
         raise V2DiffCampaignError("the D.3c controller and keep rule must be injected together")
     if controller is None:
@@ -435,6 +469,8 @@ def run_v2_diff_campaign(
     ledger.touch(exist_ok=False)
     summary_path = runs / "campaign_summary.json"
     evaluated = EvaluatedStates()
+    duplicate_executor = ExecuteDuplicateStates() if execute_duplicates else None
+    run_evaluated = duplicate_executor if duplicate_executor is not None else evaluated
     timeouts: dict[str, int] = {}
     kit_dir = Path(node_dir).resolve()
     incumbent_dir = kit_dir
@@ -457,6 +493,18 @@ def run_v2_diff_campaign(
         with ledger.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(stored, sort_keys=True, default=str) + "\n")
             handle.flush()
+
+    def rule_record(status: str | None, *, duplicate: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """The C3 diff rule layer and its decided one-line skip display."""
+        if status == "inert":
+            return {"rule": "rule_noop", "action": "skip", "skip_display": "one_line/v1"}
+        if status == "duplicate":
+            if duplicate_executor is not None:
+                return {"rule": "rule_duplicate", "action": "execute", "skip_display": None,
+                        "duplicate_of": (duplicate or {}).get("duplicate_of")}
+            return {"rule": "rule_duplicate", "action": "skip", "skip_display": "one_line/v1",
+                    "duplicate_of": (duplicate or {}).get("duplicate_of")}
+        return None
 
     def better(value: float, best: float | None) -> bool:
         return best is None or (value > best if spec.metric_direction == "maximize" else value < best)
@@ -623,6 +671,8 @@ def run_v2_diff_campaign(
                 entry["decision_hint"] = "worker_runs"
                 return None, None
             run_id = step_tag + (f"_r{attempt}" if attempt else "")
+            if duplicate_executor is not None:
+                duplicate_executor.last_duplicate = None
 
             def capture_result(result: Any) -> None:
                 nonlocal worker_runs_used
@@ -636,7 +686,7 @@ def run_v2_diff_campaign(
                 result = execute_runner(
                     run_id, source_snapshot, on_result=capture_result if controller is not None or capped else None,
                     train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
-                    evaluated=evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
+                    evaluated=run_evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
             except IntegrityError as error:
                 append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_integrity",
                         "error": str(error), "runs": entry["runs"], "incumbent_after": str(incumbent_dir)})
@@ -661,7 +711,7 @@ def run_v2_diff_campaign(
                 if timeouts[state] >= timeout_cap:
                     final = RunOutcome.divergent(TIMEOUT_REPEATED, timeouts=timeouts[state], code_state_sha256=state)
                     diff = result.record.get("diff") or {}
-                    evaluated.register(run_id, code_state_sha256=state,
+                    run_evaluated.register(run_id, code_state_sha256=state,
                                        normalised_diff_sha256=diff.get("normalised_diff_sha256"),
                                        incumbent_code_state_sha256=result.record.get("incumbent_code_state_sha256"))
                     entry["decision_hint"] = "timeout_repeated"
@@ -871,6 +921,13 @@ def run_v2_diff_campaign(
                 # calls, extra ledger keys or injected keep rule.
                 outcome, result = run_with_retries(f"s{step:03d}", recount.text, entry)
                 hint = entry.pop("decision_hint")
+                if result is not None:
+                    diff_record = result.record.get("diff") or {}
+                    detected_duplicate = duplicate_executor.last_duplicate if duplicate_executor is not None else None
+                    rule = rule_record("duplicate" if detected_duplicate else diff_record.get("status"),
+                                       duplicate=detected_duplicate or diff_record)
+                    if rule is not None:
+                        entry["rule_layer"] = rule
                 if outcome is not None:
                     entry["final_outcome"] = outcome.to_dict()
                 if hint.startswith("not_run_") or hint in {"infrastructure_failure_final", "worker_runs"}:
@@ -912,6 +969,14 @@ def run_v2_diff_campaign(
                     controller_version=e1_decision.controller_version, input_hash=e1_decision.input_hash)
                 accepted_e1_decision_hash = accepted_e1_decision.payload_hash()
                 entry["control"]["e1"] = accepted_e1_decision.to_dict()
+                application = e1_context.diff_application
+                rule = rule_record(application.get("status"), duplicate=application.get("provenance"))
+                if rule is not None:
+                    if application.get("status") == "duplicate":
+                        executes = e1_decision.action == "execute" and execute_duplicates
+                        rule["action"] = "execute" if executes else "skip"
+                        rule["skip_display"] = None if executes else "one_line/v1"
+                    entry["rule_layer"] = rule
                 if e1_decision.action == "skip":
                     entry["decision"] = "skipped"
                 else:
