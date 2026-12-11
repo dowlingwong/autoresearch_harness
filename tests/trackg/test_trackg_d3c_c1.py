@@ -164,6 +164,28 @@ def test_apply_check_e1_execution_e2_order_and_forecast_overrides_strictly_bette
     assert entries[1]["control"]["keep"]["action"] == "keep"
 
 
+def test_e1_ledger_prefix_is_prior_only_and_cloned(tmp_path):
+    controller = Controller()
+    entries = run_campaign(
+        tmp_path, ScriptedChat([reply(lr("0.1", "0.2")), reply(lr("0.2", "0.3"))]),
+        controller=controller, keep_rule=KeepRule(), verify_seeds=(41, 42))
+
+    assert [entry["decision"] for entry in entries] == ["baseline", "kept", "kept"]
+    assert [context.step for context in controller.e1_contexts] == [1, 2]
+    for context in controller.e1_contexts:
+        assert [entry["step"] for entry in context.ledger_prefix] == list(range(context.step))
+        assert all(entry["step"] < context.step for entry in context.ledger_prefix)
+        assert all("runs" in entry and "best_after" in entry for entry in context.ledger_prefix)
+    assert controller.e1_contexts[1].ledger_prefix[1]["decision"] == "kept"
+    clone = d3c.clone_e1_context(controller.e1_contexts[1])
+    assert clone.to_record()["ledger_prefix"] == controller.e1_contexts[1].to_record()["ledger_prefix"]
+    assert clone.input_hash() == controller.e1_contexts[1].input_hash()
+    legacy = dataclasses.replace(controller.e1_contexts[0], ledger_prefix=None)
+    assert "ledger_prefix" not in legacy.to_record()
+    with pytest.raises(d3c.D3CContractError, match="ledger prefix"):
+        dataclasses.replace(controller.e1_contexts[0], ledger_prefix=({"step": 1},))
+
+
 def test_e1_skip_costs_manager_call_and_runs_no_worker(tmp_path):
     calls, raw_reply = [], reply(lr("0.1", "0.2"))
     chat = ScriptedChat([raw_reply])

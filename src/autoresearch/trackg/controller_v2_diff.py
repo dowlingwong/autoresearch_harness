@@ -234,6 +234,7 @@ class E1Context:
     diff_application: Mapping[str, Any]
     budget: D3CBudget
     node: Mapping[str, Any]
+    ledger_prefix: tuple[Mapping[str, Any], ...] | None = None
 
     def __post_init__(self) -> None:
         if self.epoch != "E1" or type(self.step) is not int or self.step < 1:
@@ -258,18 +259,30 @@ class E1Context:
         object.__setattr__(self, "node", _freeze_json(self.node, "node"))
         history = tuple(_freeze_json(item, "history item") for item in self.history)
         object.__setattr__(self, "history", history)
+        if self.ledger_prefix is None:
+            prefix = None
+        else:
+            prefix = tuple(_freeze_json(item, "ledger prefix entry") for item in self.ledger_prefix)
+            if any(not isinstance(item, Mapping) for item in prefix):
+                raise D3CContractError("E1Context ledger prefix entries must be objects")
+            if prefix and [item.get("step") for item in prefix] != list(range(self.step)):
+                raise D3CContractError("E1Context ledger prefix must contain exactly steps 0..step-1")
+        object.__setattr__(self, "ledger_prefix", prefix)
 
     def to_record(self) -> dict[str, Any]:
-        return {"epoch": self.epoch, "step": self.step,
-                "proposal": {"schema_version": self.proposal.schema_version,
-                             "rationale": self.proposal.rationale, "summary": self.proposal.summary,
-                             "objective": self.proposal.objective, "diff": self.proposal.diff},
-                "incumbent_path": str(self.incumbent_path), "candidate_path": str(self.candidate_path),
-                "incumbent_tree_sha256": self.incumbent_tree_sha256,
-                "candidate_tree_sha256": self.candidate_tree_sha256,
-                "history": _thaw_json(self.history), "best": self.best,
-                "diff_application": _thaw_json(self.diff_application), "budget": self.budget.to_dict(),
-                "node": _thaw_json(self.node)}
+        record = {"epoch": self.epoch, "step": self.step,
+                  "proposal": {"schema_version": self.proposal.schema_version,
+                               "rationale": self.proposal.rationale, "summary": self.proposal.summary,
+                               "objective": self.proposal.objective, "diff": self.proposal.diff},
+                  "incumbent_path": str(self.incumbent_path), "candidate_path": str(self.candidate_path),
+                  "incumbent_tree_sha256": self.incumbent_tree_sha256,
+                  "candidate_tree_sha256": self.candidate_tree_sha256,
+                  "history": _thaw_json(self.history), "best": self.best,
+                  "diff_application": _thaw_json(self.diff_application),
+                  "budget": self.budget.to_dict(), "node": _thaw_json(self.node)}
+        if self.ledger_prefix is not None:
+            record["ledger_prefix"] = _thaw_json(self.ledger_prefix)
+        return record
 
     def input_hash(self) -> str:
         return _canonical_hash(self.to_record())
@@ -479,7 +492,7 @@ def clone_e1_context(context: E1Context) -> E1Context:
                      candidate_tree_sha256=context.candidate_tree_sha256,
                      history=_thaw_json(context.history), best=context.best,
                      diff_application=_thaw_json(context.diff_application), budget=clone_budget(context.budget),
-                     node=_thaw_json(context.node))
+                     node=_thaw_json(context.node), ledger_prefix=_thaw_json(context.ledger_prefix))
 
 
 def clone_e2_context(context: E2Context) -> E2Context:
@@ -660,6 +673,7 @@ def prepare_e1(
     expected_incumbent_state: str | None,
     expected_incumbent_tree_sha256: str,
     interpreter: str,
+    ledger_prefix: Sequence[Mapping[str, Any]] | None = None,
 ) -> PreparedE1:
     """Create pinned incumbent/candidate snapshots and apply-check without a worker run.
 
@@ -709,6 +723,7 @@ def prepare_e1(
                         incumbent_path=incumbent_snapshot_path, candidate_path=candidate_snapshot_path,
                         incumbent_tree_sha256=incumbent.sha256, candidate_tree_sha256=candidate.sha256,
                         history=tuple(history), best=best,
+                         ledger_prefix=None if ledger_prefix is None else tuple(ledger_prefix),
                         diff_application={"status": application.status, "applied": application.applied,
                                           "provenance": dict(application.provenance)},
                         budget=budget, node=node)

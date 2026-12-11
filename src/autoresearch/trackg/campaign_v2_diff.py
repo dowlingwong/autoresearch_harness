@@ -841,7 +841,7 @@ def run_v2_diff_campaign(
                         budget=budget_view(step), evaluated=evaluated, frozen_pin=frozen_pin,
                         expected_incumbent_state=expected_state[0],
                         expected_incumbent_tree_sha256=expected_incumbent_tree.sha256,
-                        interpreter=interpreter)
+                        interpreter=interpreter, ledger_prefix=tuple(entries))
                 except Exception as error:
                     stop_controller(entry, error)
                 e1_context = prepared.context
