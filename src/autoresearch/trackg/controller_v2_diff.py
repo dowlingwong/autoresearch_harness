@@ -330,9 +330,9 @@ class VerifyResult:
         planned = tuple(_freeze_json(run, "verify planned run") for run in self.planned_runs)
         prefixes: set[str] = set()
         for index, run in enumerate(planned):
-            pair_index, seed_index = divmod(index, 2)
-            pair_number, seed = pair_index + 1, seeds[seed_index]
-            role = "candidate" if seed_index == 0 else "incumbent"
+            pair_index, role_index = divmod(index, 2)
+            pair_number, seed = pair_index + 1, seeds[pair_index]
+            role = "candidate" if role_index == 0 else "incumbent"
             run_id = run.get("run_id")
             match = re.fullmatch(r"(.+)_verify_([ci])([12])", run_id) if isinstance(run_id, str) else None
             if match is None:

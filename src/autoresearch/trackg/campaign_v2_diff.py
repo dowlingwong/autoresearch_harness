@@ -421,6 +421,7 @@ def run_v2_diff_campaign(
     # loop keeps its original behaviour and ledger shape.
     worker_runs_used = 0
     llm_calls_used = 0
+    best: float | None = None
     expected_incumbent_tree: d3c.TreeSnapshot | None = None
 
     def append(entry: dict[str, Any]) -> None:

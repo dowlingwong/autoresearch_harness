@@ -549,7 +549,7 @@ def test_verify_result_rejects_unbound_plan_and_pair_records():
 
 
 def _promoted_path(context):
-    return context.candidate_path.parent.parent / f"s{context.step:03d}" / "code"
+    return context.e1.candidate_path.parent.parent / f"s{context.e1.step:03d}" / "code"
 
 
 def _mutate_uncovered(root, mutation):
@@ -762,7 +762,7 @@ def test_nested_snapshot_deletion_is_normalized_and_stops_completely(tmp_path):
 
     class DeletingE2(Controller):
         def decide_e2(self, context):
-            (context.candidate_path / "config.yaml").unlink()
+            (context.e1.candidate_path / "config.yaml").unlink()
             return super().decide_e2(context)
 
     with pytest.raises(d3c.D3CContractError, match="tree snapshot tampered"):
