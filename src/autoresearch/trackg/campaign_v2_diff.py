@@ -515,12 +515,18 @@ def run_v2_diff_campaign(
         try:
             verify_bindings(prepared, promoted)
             before = context.input_hash()
-            decision = validator(function(context))
+            callback_context = d3c.clone_context(context)
+            returned = validator(function(callback_context))
             verify_bindings(prepared, promoted)
+            if callback_context.input_hash() != before:
+                raise d3c.D3CContractError("callback context changed during the callback")
             if context.input_hash() != before:
-                raise d3c.D3CContractError("context changed during the callback")
-            if decision.input_hash != before:
+                raise d3c.D3CContractError("private context changed during the callback")
+            if returned.input_hash != before:
                 raise d3c.D3CContractError("decision input_hash does not bind the supplied context")
+            decision = d3c.clone_decision(returned)
+            if decision.payload_hash() != returned.payload_hash():
+                raise d3c.D3CContractError("private decision copy changed the returned payload")
         except Exception as error:
             try:
                 verify_bindings(prepared, promoted)
@@ -531,11 +537,14 @@ def run_v2_diff_campaign(
         return decision
 
     def execute_runner(run_id: str, source_snapshot: d3c.TreeSnapshot | None,
-                       **run_kwargs: Any) -> Any:
-        """Run from a private verified copy so callbacks cannot race the source copy."""
+                       on_result: Callable[[Any], None] | None = None, **run_kwargs: Any) -> Any:
+        """Run from a private verified copy, capturing the result before post-run checks."""
         if source_snapshot is None:
-            return runner_factory(spec, incumbent_dir, runs, frozen_pin=frozen_pin,
-                                  protect_paths=(kit_dir,)).run(run_id, limits, **run_kwargs)
+            result = runner_factory(spec, incumbent_dir, runs, frozen_pin=frozen_pin,
+                                    protect_paths=(kit_dir,)).run(run_id, limits, **run_kwargs)
+            if on_result is not None:
+                on_result(result)
+            return result
         try:
             source_snapshot.verify()
             with tempfile.TemporaryDirectory(prefix="d3c-exec-") as temporary:
@@ -548,6 +557,8 @@ def run_v2_diff_campaign(
                 execution.verify()
                 result = runner_factory(spec, execution_root, runs, frozen_pin=frozen_pin,
                                         protect_paths=(kit_dir,)).run(run_id, limits, **run_kwargs)
+                if on_result is not None:
+                    on_result(result)
                 execution.verify()
                 source_snapshot.verify()
                 return result
@@ -567,17 +578,24 @@ def run_v2_diff_campaign(
             run_id = step_tag + (f"_r{attempt}" if attempt else "")
             if duplicate_executor is not None:
                 duplicate_executor.last_duplicate = None
+
+            def capture_result(result: Any) -> None:
+                nonlocal worker_runs_used
+                entry["runs"].append(manager_view(result.record))
+                if controller is not None and result.record.get("executed"):
+                    worker_runs_used += 1
+
             try:
                 result = execute_runner(
-                    run_id, source_snapshot, train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
+                    run_id, source_snapshot, on_result=capture_result if controller is not None else None,
+                    train_seed=train_seed, split_seed=split_seed, diff_text=diff_text,
                     evaluated=run_evaluated, interpreter=interpreter, expected_incumbent_state=expected_state[0])
             except IntegrityError as error:
                 append({"schema": LEDGER_SCHEMA, "step": entry.get("step"), "decision": "stop_integrity",
                         "error": str(error), "runs": entry["runs"], "incumbent_after": str(incumbent_dir)})
                 raise
-            entry["runs"].append(manager_view(result.record))
-            if controller is not None and result.record.get("executed"):
-                worker_runs_used += 1
+            if controller is None:
+                entry["runs"].append(manager_view(result.record))
             if record_gate is not None and result.record.get("executed"):
                 try:
                     record_gate(result.record)
@@ -668,10 +686,23 @@ def run_v2_diff_campaign(
             outcomes: dict[str, RunOutcome | None] = {}
             for role in ("candidate", "incumbent"):
                 run_id = f"{step_tag}_verify_{'c' if role == 'candidate' else 'i'}{pair_index}"
+                captured: dict[str, Any] = {}
+
+                def capture_result(result: Any) -> None:
+                    nonlocal worker_runs_used
+                    record = manager_view(result.record)
+                    record.update(verify_role=role, verify_pair=pair_index, verify_seed=seed,
+                                  charged_worker_run=bool(result.record.get("executed")))
+                    captured["record"] = record
+                    meta["runs"].append(record)
+                    if result.record.get("executed"):
+                        worker_runs_used += 1
+                        meta["charged_worker_runs"] += 1
+
                 try:
                     verify_bindings(prepared, promoted)
                     result = execute_runner(
-                        run_id, source_snapshot, train_seed=seed, split_seed=seed,
+                        run_id, source_snapshot, on_result=capture_result, train_seed=seed, split_seed=seed,
                         diff_text=diff_text if role == "candidate" else None,
                         evaluated=None, register_evaluated=False, keep_code_snapshot=False,
                         interpreter=interpreter, expected_incumbent_state=expected_state[0])
@@ -681,13 +712,7 @@ def run_v2_diff_campaign(
                 except IntegrityError as error:
                     record_stop("stop_integrity", error)
                     raise
-                record = manager_view(result.record)
-                record.update(verify_role=role, verify_pair=pair_index, verify_seed=seed,
-                              charged_worker_run=bool(result.record.get("executed")))
-                meta["runs"].append(record)
-                if result.record.get("executed"):
-                    worker_runs_used += 1
-                    meta["charged_worker_runs"] += 1
+                record = captured["record"]
                 if record_gate is not None and result.record.get("executed"):
                     try:
                         record_gate(result.record)
