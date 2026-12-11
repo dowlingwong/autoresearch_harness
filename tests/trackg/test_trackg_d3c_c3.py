@@ -85,6 +85,13 @@ def test_controller_execute_cannot_bypass_default_duplicate_rule(tmp_path):
     assert entries[2]["control"]["e1"]["action"] == "execute"
 
 
+def test_duplicate_switch_refuses_controller_composition(tmp_path):
+    with pytest.raises(V2DiffCampaignError, match="A0 no-controller"):
+        run(tmp_path, [reply(lr("0.1", "0.2"))], execute_duplicates=True,
+            controller=Controller(), keep_rule=KeepRule(), verify_seeds=(41, 42))
+    assert not (tmp_path / "runs").exists()
+
+
 def test_duplicate_switch_requires_a_boolean(tmp_path):
     with pytest.raises(V2DiffCampaignError, match="boolean"):
         run(tmp_path, [reply(lr("0.1", "0.2"))], execute_duplicates=1)

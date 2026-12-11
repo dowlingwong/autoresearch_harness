@@ -423,6 +423,8 @@ def run_v2_diff_campaign(
         raise V2DiffCampaignError("timeout_cap must be >= 1 and max_infra_reruns >= 0")
     if type(execute_duplicates) is not bool:
         raise V2DiffCampaignError("execute_duplicates must be a boolean")
+    if execute_duplicates and controller is not None:
+        raise V2DiffCampaignError("execute_duplicates is the A0 no-controller switch")
     if (controller is None) != (keep_rule is None):
         raise V2DiffCampaignError("the D.3c controller and keep rule must be injected together")
     if controller is None:
