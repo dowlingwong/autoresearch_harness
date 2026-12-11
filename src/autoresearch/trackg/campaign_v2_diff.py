@@ -799,8 +799,6 @@ def run_v2_diff_campaign(
         meta: dict[str, Any] = {"schema": d3c.D3C_VERIFY_SCHEMA, "r": d3c.VERIFY_R,
                                 "seeds": list(call_verify_seeds), "planned_runs": planned,
                                 "runs": [], "pairs": [], "charged_worker_runs": 0, "complete": False}
-        if verify_seed_provider is not None:
-            meta.update(verify_seed_policy="per_call", verify_call_index=proposal_calls_used)
         entry["verify"] = meta
 
         def stop_verify(decision: str, error: Exception) -> None:

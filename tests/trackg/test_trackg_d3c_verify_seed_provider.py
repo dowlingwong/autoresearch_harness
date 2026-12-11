@@ -73,11 +73,11 @@ def test_provider_pairs_at_calls_1_2_79_80_are_fresh_and_recorded(tmp_path):
 
     assert provider_calls == [(71013, 1), (71013, 2), (71013, 79), (71013, 80)]
     assert [entry["step"] for entry in verified] == [1, 2, 79, 80]
-    assert [entry["verify"]["verify_call_index"] for entry in verified] == [1, 2, 79, 80]
     assert [entry["verify"]["seeds"] for entry in verified] == [
         [1001, 1002], [1003, 1004], [1157, 1158], [1159, 1160]]
-    assert all(entry["verify"]["verify_seed_policy"] == "per_call" for entry in verified)
     assert all(entry["verify"]["charged_worker_runs"] == 4 for entry in verified)
+    assert all(set(entry["verify"]) == {"schema", "r", "seeds", "planned_runs", "runs", "pairs",
+                                        "charged_worker_runs", "complete"} for entry in verified)
     for entry in verified:
         assert [run["verify_seed"] for run in entry["verify"]["runs"]] == [
             entry["verify"]["seeds"][0], entry["verify"]["seeds"][0],
@@ -98,7 +98,7 @@ def test_provider_call_index_counts_invalid_proposals(tmp_path):
 
     assert entries[1]["decision"] == "invalid_proposal"
     assert provider_calls == [(71013, 2)]
-    assert entries[2]["verify"]["verify_call_index"] == 2
+    assert entries[2]["step"] == 2 and entries[2]["verify"]["seeds"] == [41, 42]
 
 
 def test_static_path_keeps_the_original_verify_record_shape(tmp_path):
