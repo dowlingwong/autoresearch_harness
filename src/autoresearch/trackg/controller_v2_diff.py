@@ -1,0 +1,440 @@
+"""Injectable D.3c C1 controller contract for the v2-diff engine.
+
+The v2-diff campaign is the code-diff engine named by Paper B's D.3c scoping
+memo.  This module is deliberately harness-side and has no Paper B imports.  A
+paper adapter can translate its own prior/controller objects to these small
+dataclasses without moving control-plane state transitions out of the harness.
+
+Epochs
+======
+
+* ``E1Context`` is built after the manager's diff has been parsed and
+  apply-checked in an uncharged working-copy snapshot, immediately before the
+  normal worker path.  ``D3CController.decide_e1`` returns ``execute`` or
+  ``skip``.  A skip has already paid for the manager call and runs no worker.
+* ``E2Context`` is built from the executed proposal's provisional outcome.  It
+  carries the exact E1 context and decision (therefore the E1 forecast).
+  ``D3CController.decide_e2`` returns ``continue`` or ``verify``.  ``verify`` is
+  feasible only for an ``ok`` provisional outcome and causes exactly four
+  charged worker runs: candidate/incumbent pairs at the two declared seeds.  If
+  verification completes, E2 is called once more with the verify response.
+* ``D3CKeepRule.decide`` then makes the final ``keep``/``discard`` decision from
+  that same E2 context.  The legacy strictly-better rule is not consulted when
+  this injectable path is in use.
+
+The campaign owns all transitions, accounting and ledger writes.  Controllers
+only return decisions.  ``worker_runs`` on a decision is the required charge
+(execute = 1, verify = 4, all final/no-run actions = 0); C1 reports it for the
+later budget unit and does not itself enforce a worker-run or LLM-call cap.
+The baseline is a charged worker run, so the first E1 context reports
+``worker_runs_used == 1`` after a successful baseline; C2 preserves this
+convention unless the signed D.3 accounting says otherwise.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Mapping, Protocol, Sequence
+
+from autoresearch.trackg.diff_support import EvaluatedStates, apply_diff, code_state_hashes
+from autoresearch.trackg.node_template import TrackGNodeSpec
+from autoresearch.trackg.proposal_v2_diff import DiffProposal
+
+D3C_CONTROL_SCHEMA = "trackg_d3c_control/v1"
+D3C_VERIFY_SCHEMA = "trackg_d3c_verify/v1"
+VERIFY_R = 2
+VERIFY_WORKER_RUNS = 2 * VERIFY_R
+
+_E1_ACTIONS = frozenset({"execute", "skip"})
+_E2_ACTIONS = frozenset({"continue", "verify"})
+_KEEP_ACTIONS = frozenset({"keep", "discard"})
+_REQUIRED_WORKER_RUNS = {"execute": 1, "skip": 0, "continue": 0,
+                         "verify": VERIFY_WORKER_RUNS, "keep": 0, "discard": 0}
+
+
+class D3CContractError(ValueError):
+    """A malformed controller contract or missing epoch state; fail closed."""
+
+
+def _json_copy(value: Mapping[str, Any], name: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise D3CContractError(f"{name} must be a mapping")
+    payload = dict(value)
+    try:
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise D3CContractError(f"{name} must be JSON-serialisable without NaN: {error}") from error
+    return payload
+
+
+def _canonical_hash(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _nonnegative_int(value: Any, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise D3CContractError(f"{name} must be a non-negative integer")
+    return value
+
+
+@dataclass(frozen=True)
+class D3CBudget:
+    """Budget facts visible at E1/E2.
+
+    ``proposal_cap`` is the existing v2-diff manager-call loop budget.  The
+    trial aliases have the same value in C1.  Worker/LLM caps are ``None`` until
+    C2 supplies them; counters are still maintained so C2 can enforce them
+    without another controller-visible schema change.
+    """
+
+    proposal_cap: int
+    proposal_calls_used: int
+    proposal_calls_remaining: int
+    trial_cap: int
+    trials_used: int
+    trials_remaining: int
+    worker_run_cap: int | None
+    worker_runs_used: int
+    worker_runs_remaining: int | None
+    llm_call_cap: int | None
+    llm_calls_used: int
+    llm_calls_remaining: int | None
+
+    def __post_init__(self) -> None:
+        for name in ("proposal_cap", "proposal_calls_used", "proposal_calls_remaining",
+                     "trial_cap", "trials_used", "trials_remaining", "worker_runs_used", "llm_calls_used"):
+            _nonnegative_int(getattr(self, name), name)
+        for name in ("worker_run_cap", "llm_call_cap", "worker_runs_remaining", "llm_calls_remaining"):
+            value = getattr(self, name)
+            if value is not None:
+                _nonnegative_int(value, name)
+        if self.proposal_cap < 1 or self.trial_cap < 1:
+            raise D3CContractError("proposal/trial caps must be positive")
+        if self.proposal_calls_used > self.proposal_cap or self.trials_used > self.trial_cap:
+            raise D3CContractError("proposal/trial usage exceeds its cap")
+        if self.proposal_calls_remaining != self.proposal_cap - self.proposal_calls_used:
+            raise D3CContractError("proposal_calls_remaining is inconsistent")
+        if self.trials_remaining != self.trial_cap - self.trials_used:
+            raise D3CContractError("trials_remaining is inconsistent")
+        if self.worker_run_cap is None:
+            if self.worker_runs_remaining is not None:
+                raise D3CContractError("worker_runs_remaining requires worker_run_cap")
+        else:
+            if self.worker_runs_used > self.worker_run_cap:
+                raise D3CContractError("worker_runs_used exceeds worker_run_cap")
+            if self.worker_runs_remaining != self.worker_run_cap - self.worker_runs_used:
+                raise D3CContractError("worker_runs_remaining is inconsistent")
+        if self.llm_call_cap is None:
+            if self.llm_calls_remaining is not None:
+                raise D3CContractError("llm_calls_remaining requires llm_call_cap")
+        else:
+            if self.llm_calls_used > self.llm_call_cap:
+                raise D3CContractError("llm_calls_used exceeds llm_call_cap")
+            if self.llm_calls_remaining != self.llm_call_cap - self.llm_calls_used:
+                raise D3CContractError("llm_calls_remaining is inconsistent")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
+class D3CDecision:
+    """One controller/keep-rule response, including its required run charge."""
+
+    action: str
+    worker_runs: int
+    llm_calls: int = 0
+    forecast: Mapping[str, Any] = field(default_factory=dict)
+    detail: Mapping[str, Any] = field(default_factory=dict)
+    controller_version: str = "unknown"
+    input_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if self.action not in _REQUIRED_WORKER_RUNS:
+            raise D3CContractError(f"unknown D.3c action {self.action!r}")
+        expected = _REQUIRED_WORKER_RUNS[self.action]
+        if type(self.worker_runs) is not int or self.worker_runs != expected:
+            raise D3CContractError(f"action {self.action!r} requires worker_runs={expected}, got {self.worker_runs!r}")
+        _nonnegative_int(self.llm_calls, "llm_calls")
+        if not isinstance(self.controller_version, str) or not self.controller_version:
+            raise D3CContractError("controller_version must be a non-empty string")
+        if not isinstance(self.input_hash, str):
+            raise D3CContractError("input_hash must be a string")
+        object.__setattr__(self, "forecast", _json_copy(self.forecast, "forecast"))
+        object.__setattr__(self, "detail", _json_copy(self.detail, "detail"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"action": self.action, "worker_runs": self.worker_runs, "llm_calls": self.llm_calls,
+                "forecast": dict(self.forecast), "detail": dict(self.detail),
+                "controller_version": self.controller_version, "input_hash": self.input_hash}
+
+
+@dataclass(frozen=True)
+class E1Context:
+    """Leak-safe post-apply-check, pre-execution state for one proposal."""
+
+    epoch: Literal["E1"]
+    step: int
+    proposal: DiffProposal
+    incumbent_path: Path
+    candidate_path: Path
+    history: tuple[Mapping[str, Any], ...]
+    best: float | None
+    diff_application: Mapping[str, Any]
+    budget: D3CBudget
+    node: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.epoch != "E1" or type(self.step) is not int or self.step < 1:
+            raise D3CContractError("E1Context needs epoch E1 and a positive step")
+        if not isinstance(self.proposal, DiffProposal):
+            raise D3CContractError("E1Context needs the parsed DiffProposal")
+        if not isinstance(self.incumbent_path, Path) or not isinstance(self.candidate_path, Path):
+            raise D3CContractError("E1Context paths must be pathlib.Path values")
+        if not self.incumbent_path.is_dir() or not self.candidate_path.is_dir():
+            raise D3CContractError("E1Context incumbent/candidate path is missing")
+        application = _json_copy(self.diff_application, "diff_application")
+        if application.get("status") not in {"applied", "refused", "inert", "duplicate"} \
+                or not isinstance(application.get("provenance"), Mapping):
+            raise D3CContractError("E1Context has no complete diff application/provenance state")
+        object.__setattr__(self, "diff_application", application)
+        if not isinstance(self.budget, D3CBudget):
+            raise D3CContractError("E1Context needs D3CBudget state")
+        object.__setattr__(self, "node", _json_copy(self.node, "node"))
+        history = tuple(_json_copy(item, "history item") for item in self.history)
+        object.__setattr__(self, "history", history)
+
+    def to_record(self) -> dict[str, Any]:
+        return {"epoch": self.epoch, "step": self.step,
+                "proposal": {"schema_version": self.proposal.schema_version,
+                             "rationale": self.proposal.rationale, "summary": self.proposal.summary,
+                             "objective": self.proposal.objective, "diff": self.proposal.diff},
+                "incumbent_path": str(self.incumbent_path), "candidate_path": str(self.candidate_path),
+                "history": [dict(item) for item in self.history], "best": self.best,
+                "diff_application": dict(self.diff_application), "budget": self.budget.to_dict(),
+                "node": dict(self.node)}
+
+    def input_hash(self) -> str:
+        return _canonical_hash(self.to_record())
+
+
+@dataclass(frozen=True)
+class VerifyPair:
+    seed: int
+    candidate: Mapping[str, Any]
+    incumbent: Mapping[str, Any]
+    candidate_value: float | None
+    incumbent_value: float | None
+    delta: float | None
+
+    def __post_init__(self) -> None:
+        _nonnegative_int(self.seed, "verify seed")
+        object.__setattr__(self, "candidate", _json_copy(self.candidate, "verify candidate record"))
+        object.__setattr__(self, "incumbent", _json_copy(self.incumbent, "verify incumbent record"))
+        for name in ("candidate_value", "incumbent_value", "delta"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)
+                                      or not math.isfinite(value)):
+                raise D3CContractError(f"{name} must be a finite number or None")
+        if (self.candidate_value is None) != (self.incumbent_value is None) or (self.delta is None) != (
+                self.candidate_value is None or self.incumbent_value is None):
+            raise D3CContractError("verify delta requires both finite candidate and incumbent values")
+        if self.candidate_value is not None and self.incumbent_value is not None \
+                and self.delta != self.candidate_value - self.incumbent_value:
+            raise D3CContractError("verify delta must equal candidate_value - incumbent_value")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"seed": self.seed, "candidate": dict(self.candidate), "incumbent": dict(self.incumbent),
+                "candidate_value": self.candidate_value, "incumbent_value": self.incumbent_value,
+                "delta": self.delta}
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    """Completed r=2 verification: two candidate/incumbent pairs, four runs."""
+
+    r: int
+    seeds: tuple[int, ...]
+    pairs: tuple[VerifyPair, ...]
+    planned_runs: tuple[Mapping[str, Any], ...]
+    charged_worker_runs: int = VERIFY_WORKER_RUNS
+
+    def __post_init__(self) -> None:
+        if self.r != VERIFY_R or len(self.seeds) != VERIFY_R or len(self.pairs) != VERIFY_R:
+            raise D3CContractError(f"verify requires exactly r={VERIFY_R} seed pairs")
+        seeds = tuple(_nonnegative_int(seed, "verify seed") for seed in self.seeds)
+        if len(set(seeds)) != VERIFY_R:
+            raise D3CContractError("verify seeds must be distinct")
+        if tuple(pair.seed for pair in self.pairs) != seeds:
+            raise D3CContractError("verify pairs do not match the declared seeds")
+        if self.charged_worker_runs != VERIFY_WORKER_RUNS or len(self.planned_runs) != VERIFY_WORKER_RUNS:
+            raise D3CContractError(f"verify must charge exactly {VERIFY_WORKER_RUNS} planned worker runs")
+        object.__setattr__(self, "seeds", seeds)
+        object.__setattr__(self, "planned_runs", tuple(_json_copy(run, "verify planned run")
+                                                       for run in self.planned_runs))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": D3C_VERIFY_SCHEMA, "r": self.r, "seeds": list(self.seeds),
+                "planned_runs": [dict(run) for run in self.planned_runs],
+                "pairs": [pair.to_dict() for pair in self.pairs],
+                "charged_worker_runs": self.charged_worker_runs, "complete": True}
+
+
+@dataclass(frozen=True)
+class E2Context:
+    """Provisional outcome plus the exact E1 state/decision and optional verify."""
+
+    epoch: Literal["E2"]
+    e1: E1Context
+    e1_decision: D3CDecision
+    provisional_outcome: Mapping[str, Any]
+    provisional_run: Mapping[str, Any]
+    delta_vs_best: float | None
+    budget: D3CBudget
+    verify: VerifyResult | None = None
+
+    def __post_init__(self) -> None:
+        if self.epoch != "E2" or not isinstance(self.e1, E1Context):
+            raise D3CContractError("E2Context is missing its E1 state")
+        if not isinstance(self.e1_decision, D3CDecision) or self.e1_decision.action != "execute":
+            raise D3CContractError("E2Context is missing its executed E1 decision")
+        if self.e1_decision.input_hash != self.e1.input_hash():
+            raise D3CContractError("E1 decision is not bound to the E1 context")
+        if not isinstance(self.budget, D3CBudget):
+            raise D3CContractError("E2Context needs D3CBudget state")
+        outcome = _json_copy(self.provisional_outcome, "provisional_outcome")
+        if outcome.get("kind") not in {"ok", "divergent", "infrastructure_failure"}:
+            raise D3CContractError("E2Context has no valid provisional outcome")
+        object.__setattr__(self, "provisional_outcome", outcome)
+        object.__setattr__(self, "provisional_run", _json_copy(self.provisional_run, "provisional_run"))
+        if self.verify is not None and not isinstance(self.verify, VerifyResult):
+            raise D3CContractError("E2Context verify state must be a VerifyResult")
+        if self.verify is not None and outcome.get("kind") != "ok":
+            raise D3CContractError("only an ok provisional outcome may carry verify state")
+
+    @property
+    def forecast(self) -> Mapping[str, Any]:
+        return self.e1_decision.forecast
+
+    @property
+    def e1_context(self) -> E1Context:
+        return self.e1
+
+    def to_record(self) -> dict[str, Any]:
+        return {"epoch": self.epoch, "e1": self.e1.to_record(), "e1_decision": self.e1_decision.to_dict(),
+                "provisional_outcome": dict(self.provisional_outcome),
+                "provisional_run": dict(self.provisional_run), "delta_vs_best": self.delta_vs_best,
+                "budget": self.budget.to_dict(), "verify": self.verify.to_dict() if self.verify else None}
+
+    def input_hash(self) -> str:
+        return _canonical_hash(self.to_record())
+
+
+class D3CController(Protocol):
+    def decide_e1(self, context: E1Context) -> D3CDecision: ...
+
+    def decide_e2(self, context: E2Context) -> D3CDecision: ...
+
+
+class D3CKeepRule(Protocol):
+    def decide(self, context: E2Context) -> D3CDecision: ...
+
+
+def validate_verify_seeds(seeds: Sequence[int] | None) -> tuple[int, ...]:
+    """Refuse absent, malformed, duplicated or non-r=2 verify declarations."""
+    if seeds is None or isinstance(seeds, (str, bytes)):
+        raise D3CContractError(f"controller mode requires exactly {VERIFY_R} declared verify seeds")
+    try:
+        values = tuple(seeds)
+    except TypeError as error:
+        raise D3CContractError("verify seeds must be a sequence of integers") from error
+    if len(values) != VERIFY_R:
+        raise D3CContractError(f"verify requires exactly {VERIFY_R} declared seeds, got {len(values)}")
+    values = tuple(_nonnegative_int(seed, "verify seed") for seed in values)
+    if len(set(values)) != VERIFY_R:
+        raise D3CContractError("verify seeds must be distinct")
+    return values
+
+
+def validate_e1_decision(decision: Any) -> D3CDecision:
+    if not isinstance(decision, D3CDecision) or decision.action not in _E1_ACTIONS:
+        raise D3CContractError("E1 decision must be D3CDecision(execute|skip)")
+    return decision
+
+
+def validate_e2_decision(decision: Any, *, after_verify: bool = False) -> D3CDecision:
+    if not isinstance(decision, D3CDecision):
+        raise D3CContractError("E2 decision must be a D3CDecision")
+    if after_verify:
+        if decision.action != "continue":
+            raise D3CContractError("after verify, E2 must resolve with continue (keep_rule decides keep/discard)")
+    elif decision.action not in _E2_ACTIONS:
+        raise D3CContractError("E2 decision must be D3CDecision(continue|verify)")
+    return decision
+
+
+def validate_keep_decision(decision: Any) -> D3CDecision:
+    if not isinstance(decision, D3CDecision) or decision.action not in _KEEP_ACTIONS:
+        raise D3CContractError("keep rule must return D3CDecision(keep|discard)")
+    return decision
+
+
+def prepare_e1(
+    *,
+    spec: TrackGNodeSpec,
+    incumbent_dir: Path,
+    runs_root: Path,
+    step_tag: str,
+    proposal: DiffProposal,
+    diff_text: str,
+    history: Sequence[Mapping[str, Any]],
+    best: float | None,
+    budget: D3CBudget,
+    evaluated: EvaluatedStates,
+    frozen_pin: Mapping[str, str],
+    expected_incumbent_state: str | None,
+    interpreter: str,
+) -> E1Context:
+    """Materialise and apply-check the candidate without charging a worker run.
+
+    The snapshot is retained as audit evidence (including for an E1 skip).  It
+    is separate from every real run directory and never registers an evaluated
+    state; the normal runner repeats the check on its own working copy.
+    """
+    from autoresearch.trackg import isolation  # local: keep the protocol module's import surface small
+
+    preflight_dir = runs_root / f"{step_tag}_e1"
+    work = preflight_dir / "work"
+    candidate = preflight_dir / "code"
+    try:
+        preflight_dir.mkdir()
+        shutil.copytree(incumbent_dir, work, symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+        if isolation.frozen_file_hashes(work, spec.frozen_paths) != dict(frozen_pin):
+            raise D3CContractError("E1 preflight frozen-file pin differs from the campaign pin")
+        _, raw_state = code_state_hashes(work, spec.to_base_node_spec())
+        if expected_incumbent_state is not None and raw_state != expected_incumbent_state:
+            raise D3CContractError("E1 preflight incumbent code state differs from the campaign state")
+        application = apply_diff(work, diff_text, spec.to_base_node_spec(), evaluated=evaluated,
+                                 allow_new_files=spec.allow_new_files, interpreter=interpreter)
+        shutil.copytree(work, candidate, symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    except D3CContractError:
+        raise
+    except Exception as error:
+        raise D3CContractError(f"E1 preflight failed: {type(error).__name__}: {error}") from error
+
+    node = {"name": spec.name, "metric_name": spec.metric_name, "metric_direction": spec.metric_direction,
+            "run_budget": {"kind": spec.run_budget.kind, "value": spec.run_budget.value},
+            "seed_env": {"train": spec.seed_env[0], "split": spec.seed_env[1]},
+            "node_spec_sha256": spec.raw_sha256}
+    return E1Context(epoch="E1", step=budget.proposal_calls_used, proposal=proposal,
+                     incumbent_path=incumbent_dir, candidate_path=candidate, history=tuple(history), best=best,
+                     diff_application={"status": application.status, "applied": application.applied,
+                                       "provenance": dict(application.provenance)},
+                     budget=budget, node=node)
