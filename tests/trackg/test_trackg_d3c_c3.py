@@ -48,22 +48,22 @@ def run(tmp_path, replies, **kwargs):
 
 
 def test_default_duplicate_skip_records_rule_layer_and_one_line_display(tmp_path):
-    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.1", "0.2"))])
+    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.2", "0.1"))])
     assert [entry["decision"] for entry in entries] == ["baseline", "kept", "not_run_duplicate"]
     assert entries[2]["rule_layer"] == {
         "rule": "rule_duplicate", "action": "skip", "skip_display": "one_line/v1",
-        "duplicate_of": "s001"}
+        "duplicate_of": "s000_baseline"}
     assert entries[2]["runs"][0]["executed"] is False
 
 
 def test_a0_switch_executes_duplicate_and_retains_first_state_registry(tmp_path):
-    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.1", "0.2"))],
+    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.2", "0.1"))],
                   execute_duplicates=True)
     assert [entry["decision"] for entry in entries] == ["baseline", "kept", "discarded"]
     assert entries[2]["rule_layer"]["rule"] == "rule_duplicate"
     assert entries[2]["rule_layer"]["action"] == "execute"
     assert entries[2]["rule_layer"]["skip_display"] is None
-    assert entries[2]["rule_layer"]["duplicate_of"] == "s001"
+    assert entries[2]["rule_layer"]["duplicate_of"] == "s000_baseline"
     assert entries[2]["runs"][0]["executed"] is True
     assert entries[2]["runs"][0]["diff"]["duplicate_executed"] is True
     assert entries[2]["best_after"] == pytest.approx(0.70)
@@ -78,7 +78,7 @@ def test_a0_switch_does_not_execute_inert_diff(tmp_path):
 
 
 def test_controller_execute_cannot_bypass_default_duplicate_rule(tmp_path):
-    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.1", "0.2"))],
+    entries = run(tmp_path, [reply(lr("0.1", "0.2")), reply(lr("0.2", "0.1"))],
                   controller=Controller(e1_action="execute"), keep_rule=KeepRule(), verify_seeds=(41, 42))
     assert entries[2]["decision"] == "not_run_duplicate"
     assert entries[2]["rule_layer"]["action"] == "skip"
@@ -87,5 +87,5 @@ def test_controller_execute_cannot_bypass_default_duplicate_rule(tmp_path):
 
 def test_duplicate_switch_requires_a_boolean(tmp_path):
     with pytest.raises(V2DiffCampaignError, match="boolean"):
-        run(tmp_path, [], execute_duplicates=1)
+        run(tmp_path, [reply(lr("0.1", "0.2"))], execute_duplicates=1)
     assert not (tmp_path / "runs").exists()
