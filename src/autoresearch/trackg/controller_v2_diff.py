@@ -550,8 +550,109 @@ def validate_keep_decision(decision: Any) -> D3CDecision:
     return decision
 
 
-def _tree_manifest(root: Path) -> dict[str, Any]:
-    """Hash every directory entry, including uncovered/new files and symlinks."""
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _validate_declared_data_link(root_resolved: Path, link_path: Path, resolved: Path,
+                                 expected_manifest_sha256: str) -> None:
+    """Validate the one declared top-level ``data`` symlink against its pinned manifest.
+
+    The link stays a link (never materialized).  Its resolved target must be outside
+    the pinned tree, contain a regular ``data_manifest.json`` whose sha256 equals the
+    expected pin, and match every manifest file's path, size and sha256 with no
+    nested symlink, special file, missing file or unexpected file.
+    """
+    if resolved == root_resolved or root_resolved in resolved.parents:
+        raise D3CContractError(
+            f"the top-level data symlink must resolve outside the pinned tree: {link_path} -> {resolved}")
+    if not resolved.is_dir():
+        raise D3CContractError(f"the top-level data symlink target is not a directory: {link_path} -> {resolved}")
+    manifest_path = resolved / "data_manifest.json"
+    try:
+        manifest_info = manifest_path.lstat()
+    except OSError as error:
+        raise D3CContractError(f"the data target has no data_manifest.json: {manifest_path}") from error
+    if stat.S_ISLNK(manifest_info.st_mode) or not stat.S_ISREG(manifest_info.st_mode):
+        raise D3CContractError(f"the data target data_manifest.json is not a regular file: {manifest_path}")
+    try:
+        manifest_raw = manifest_path.read_bytes()
+    except OSError as error:
+        raise D3CContractError(f"cannot read the data manifest: {manifest_path}: {error}") from error
+    if hashlib.sha256(manifest_raw).hexdigest() != expected_manifest_sha256:
+        raise D3CContractError(
+            f"the data manifest sha256 differs from the pinned manifest: {manifest_path}")
+    try:
+        payload = json.loads(manifest_raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise D3CContractError(f"the data manifest is not valid JSON: {manifest_path}: {error}") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), dict):
+        raise D3CContractError(f"the data manifest must be an object with a files mapping: {manifest_path}")
+    files = payload["files"]
+    declared: dict[str, dict[str, Any]] = {}
+    for relative, meta in files.items():
+        if not isinstance(relative, str) or not relative or relative in {".", ".."} \
+                or "\\" in relative or Path(relative).is_absolute() \
+                or any(part in {"", ".", ".."} for part in Path(relative).parts):
+            raise D3CContractError(f"the data manifest has a malformed file path: {relative!r}")
+        if relative == "data_manifest.json":
+            raise D3CContractError("the data manifest must not list itself as a data file")
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str) \
+                or not _SHA256_RE.fullmatch(meta["sha256"]) \
+                or type(meta.get("bytes")) is not int or meta["bytes"] < 0:
+            raise D3CContractError(f"the data manifest has malformed metadata for {relative!r}")
+        declared[relative] = meta
+
+    actual: dict[str, Path] = {}
+
+    def walk(path: Path, relative: str) -> None:
+        try:
+            names = sorted(os.listdir(path))
+        except OSError as error:
+            raise D3CContractError(f"cannot list the data target directory {path}: {error}") from error
+        for name in names:
+            child = path / name
+            child_relative = f"{relative}/{name}" if relative else name
+            info = child.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise D3CContractError(f"nested symlink is not allowed in a validated data target: {child}")
+            if stat.S_ISDIR(info.st_mode):
+                walk(child, child_relative)
+            elif stat.S_ISREG(info.st_mode):
+                actual[child_relative] = child
+            else:
+                raise D3CContractError(f"unsupported special file in data target: {child}")
+
+    walk(resolved, "")
+    expected_paths = set(declared) | {"data_manifest.json"}
+    if set(actual) != expected_paths:
+        missing = sorted(expected_paths - set(actual))
+        unexpected = sorted(set(actual) - expected_paths)
+        raise D3CContractError(
+            f"data target files differ from the pinned manifest: missing={missing[:5]} unexpected={unexpected[:5]}")
+    for relative, meta in declared.items():
+        path = actual[relative]
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError as error:
+            raise D3CContractError(f"cannot read data target file {path}: {error}") from error
+        if size != meta["bytes"] or digest.hexdigest() != meta["sha256"]:
+            raise D3CContractError(f"data target file differs from the pinned manifest: {relative}")
+
+
+def _tree_manifest(root: Path, *, data_manifest_sha256: str | None = None) -> dict[str, Any]:
+    """Hash every directory entry, including uncovered/new files and symlinks.
+
+    With an expected data-manifest sha256, exactly one top-level ``data`` symlink to
+    an external target carrying that manifest and its matching files is allowed.
+    """
+    if data_manifest_sha256 is not None and (not isinstance(data_manifest_sha256, str)
+                                             or not _SHA256_RE.fullmatch(data_manifest_sha256)):
+        raise D3CContractError("expected data manifest sha256 must be a lowercase sha256")
     root = Path(root)
     if not root.is_dir():
         raise D3CContractError(f"tree snapshot root is missing: {root}")
@@ -566,7 +667,13 @@ def _tree_manifest(root: Path) -> dict[str, Any]:
                 resolved = path.resolve(strict=True)
             except (OSError, RuntimeError) as error:
                 raise D3CContractError(f"unresolvable symlink in tree snapshot: {path}") from error
-            if resolved != root_resolved and root_resolved not in resolved.parents:
+            escaping = resolved != root_resolved and root_resolved not in resolved.parents
+            if relative == "data":
+                if data_manifest_sha256 is not None:
+                    _validate_declared_data_link(root_resolved, path, resolved, data_manifest_sha256)
+                elif escaping:
+                    raise D3CContractError(f"escaping symlink is not allowed in a pinned tree: {path} -> {resolved}")
+            elif escaping:
                 raise D3CContractError(f"escaping symlink is not allowed in a pinned tree: {path} -> {resolved}")
             manifest[relative] = {"kind": "symlink", "target": os.readlink(path), "mode": mode}
         elif stat.S_ISDIR(info.st_mode):
@@ -600,17 +707,22 @@ class TreeSnapshot:
     path: Path
     manifest: Mapping[str, Any]
     sha256: str
+    data_manifest_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_dir():
             raise D3CContractError("tree snapshot path is missing")
+        if self.data_manifest_sha256 is not None and (
+                not isinstance(self.data_manifest_sha256, str)
+                or not _SHA256_RE.fullmatch(self.data_manifest_sha256)):
+            raise D3CContractError("tree snapshot data manifest sha256 must be a lowercase sha256")
         object.__setattr__(self, "manifest", _freeze_json(self.manifest, "tree manifest"))
         if self.sha256 != _tree_digest(self.manifest):
             raise D3CContractError("tree snapshot digest does not match its manifest")
 
     def verify(self) -> None:
         try:
-            current = _tree_manifest(self.path)
+            current = _tree_manifest(self.path, data_manifest_sha256=self.data_manifest_sha256)
         except D3CContractError:
             raise
         except Exception as error:
@@ -619,16 +731,16 @@ class TreeSnapshot:
             raise D3CContractError(f"tree snapshot tampered: {self.path}")
 
 
-def pin_tree(path: str | Path) -> TreeSnapshot:
+def pin_tree(path: str | Path, *, data_manifest_sha256: str | None = None) -> TreeSnapshot:
     """Harness-side helper: pin a complete tree and return its verified binding."""
     root = Path(path)
     try:
-        manifest = _tree_manifest(root)
+        manifest = _tree_manifest(root, data_manifest_sha256=data_manifest_sha256)
     except D3CContractError:
         raise
     except Exception as error:
         raise D3CContractError(f"could not pin tree {root}: {type(error).__name__}: {error}") from error
-    return TreeSnapshot(root, manifest, _tree_digest(manifest))
+    return TreeSnapshot(root, manifest, _tree_digest(manifest), data_manifest_sha256)
 
 
 @dataclass(frozen=True)
@@ -662,6 +774,7 @@ def prepare_e1(
     expected_incumbent_state: str | None,
     expected_incumbent_tree_sha256: str,
     interpreter: str,
+    data_manifest_sha256: str | None = None,
 ) -> PreparedE1:
     """Create pinned incumbent/candidate snapshots and apply-check without a worker run.
 
@@ -679,7 +792,7 @@ def prepare_e1(
         if not isinstance(expected_incumbent_tree_sha256, str) \
                 or not re.fullmatch(r"[0-9a-f]{64}", expected_incumbent_tree_sha256):
             raise D3CContractError("E1 preflight is missing the expected complete-tree incumbent digest")
-        live = pin_tree(incumbent_dir)
+        live = pin_tree(incumbent_dir, data_manifest_sha256=data_manifest_sha256)
         if live.sha256 != expected_incumbent_tree_sha256:
             raise D3CContractError("live incumbent complete-tree digest changed before E1")
         preflight_dir.mkdir()
@@ -694,8 +807,8 @@ def prepare_e1(
         application = apply_diff(work, diff_text, spec.to_base_node_spec(), evaluated=evaluated,
                                  allow_new_files=spec.allow_new_files, interpreter=interpreter)
         shutil.copytree(work, candidate_snapshot_path, symlinks=True)
-        incumbent = pin_tree(incumbent_snapshot_path)
-        candidate = pin_tree(candidate_snapshot_path)
+        incumbent = pin_tree(incumbent_snapshot_path, data_manifest_sha256=data_manifest_sha256)
+        candidate = pin_tree(candidate_snapshot_path, data_manifest_sha256=data_manifest_sha256)
         if live.sha256 != incumbent.sha256:
             raise D3CContractError("E1 incumbent snapshot is not a complete copy of the live incumbent")
     except D3CContractError:

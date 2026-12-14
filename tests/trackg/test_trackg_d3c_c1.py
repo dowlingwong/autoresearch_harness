@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -107,11 +108,13 @@ def recording_factory(calls, *, infra_verify=False):
     return RecordingRunner
 
 
-def run_campaign(tmp_path, chat, *, calls=None, controller=None, keep_rule=None, verify_seeds=None):
+def run_campaign(tmp_path, chat, *, calls=None, controller=None, keep_rule=None, verify_seeds=None,
+                 data_manifest_sha256=None):
     return run_v2_diff_campaign(spec(), make_node(tmp_path), tmp_path / "runs", V2DiffManager(chat, "fixture"),
                                 LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
                                 runner_factory=recording_factory(calls if calls is not None else []),
-                                controller=controller, keep_rule=keep_rule, verify_seeds=verify_seeds)
+                                controller=controller, keep_rule=keep_rule, verify_seeds=verify_seeds,
+                                data_manifest_sha256=data_manifest_sha256)
 
 
 def test_apply_check_e1_execution_e2_order_and_forecast_overrides_strictly_better(tmp_path, monkeypatch):
@@ -722,6 +725,110 @@ def test_external_data_symlink_is_refused_before_baseline_worker(tmp_path):
     assert not (tmp_path / "runs" / "s000_baseline").exists()
     ledger = [json.loads(line) for line in (tmp_path / "runs" / "campaign_ledger.jsonl").read_text().splitlines()]
     assert ledger[-1]["decision"] == "stop_controller_contract"
+
+
+def _write_data_target(target: Path, files: dict[str, str] | None = None) -> str:
+    target.mkdir(parents=True, exist_ok=True)
+    files = files or {"train.csv": "x,y\n1,0\n"}
+    entries = {}
+    for relative, text in files.items():
+        path = target / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = text.encode("utf-8")
+        path.write_bytes(raw)
+        entries[relative] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    manifest = {"schema": "trackg_node_data/v1", "files": entries}
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    (target / "data_manifest.json").write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _replace_node_data_with_link(node: Path, target: Path) -> None:
+    shutil.rmtree(node / "data")
+    (node / "data").symlink_to(target, target_is_directory=True)
+
+
+def test_declared_external_data_link_is_accepted_when_manifest_matches(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    snapshot = d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+    assert snapshot.manifest["data"]["kind"] == "symlink"
+    assert snapshot.manifest["data"]["target"] == str(outside)
+    assert snapshot.data_manifest_sha256 == manifest_sha
+    snapshot.verify()
+    calls = []
+    entries = run_v2_diff_campaign(
+        spec(), node, tmp_path / "runs", V2DiffManager(ScriptedChat([reply(lr("0.1", "0.2"))]), "fixture"),
+        LIMITS, 1, enable_v2_diff=True, unisolated_reason="synthetic C1 test",
+        runner_factory=recording_factory(calls), controller=Controller(), keep_rule=KeepRule(),
+        verify_seeds=(41, 42), data_manifest_sha256=manifest_sha)
+    assert [entry["decision"] for entry in entries] == ["baseline", "kept"]
+    assert [call["run_id"] for call in calls] == ["s000_baseline", "s001"]
+
+
+def test_declared_data_link_refuses_a_second_external_link(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    (node / "extra").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(d3c.D3CContractError, match="escaping symlink"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
+def test_declared_data_link_refuses_a_nested_external_link(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    (node / "model" / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(d3c.D3CContractError, match="escaping symlink"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
+def test_declared_data_link_refuses_a_nested_link_in_its_target(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    (outside / "nested").symlink_to(outside / "train.csv")
+    with pytest.raises(d3c.D3CContractError, match="nested symlink"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
+def test_declared_data_link_refuses_manifest_pin_mismatch(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    with pytest.raises(d3c.D3CContractError, match="data manifest sha256 differs"):
+        d3c.pin_tree(node, data_manifest_sha256="a" * 64)
+
+
+def test_declared_data_link_refuses_a_tampered_target_file(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    _replace_node_data_with_link(node, outside)
+    (outside / "train.csv").write_text("x,y\n9,9\n", encoding="utf-8")
+    with pytest.raises(d3c.D3CContractError, match="differs from the pinned manifest"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
+def test_declared_data_link_refuses_missing_or_extra_target_files(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside, {"train.csv": "x,y\n1,0\n", "val.csv": "x,y\n0,1\n"})
+    _replace_node_data_with_link(node, outside)
+    (outside / "val.csv").unlink()
+    with pytest.raises(d3c.D3CContractError, match="data target files differ"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+    manifest_sha = _write_data_target(outside, {"train.csv": "x,y\n1,0\n"})
+    (outside / "unexpected.bin").write_bytes(b"extra")
+    with pytest.raises(d3c.D3CContractError, match="data target files differ"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
 
 
 def test_e1_added_escaping_symlink_stops_before_candidate_worker(tmp_path):

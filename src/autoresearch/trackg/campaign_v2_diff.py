@@ -432,6 +432,7 @@ def run_v2_diff_campaign(
     worker_run_cap: int | None = None,
     llm_call_cap: int | None = None,
     execute_duplicates: bool = False,
+    data_manifest_sha256: str | None = None,
 ) -> list[dict[str, Any]]:
     if enable_v2_diff is not True:
         raise V2DiffCampaignError("the v2-diff campaign path is off: pass enable_v2_diff=True explicitly")
@@ -672,7 +673,7 @@ def run_v2_diff_campaign(
                 execution_root = Path(temporary) / "source"
                 shutil.copytree(source_snapshot.path, execution_root, symlinks=True)
                 source_snapshot.verify()
-                execution = d3c.pin_tree(execution_root)
+                execution = d3c.pin_tree(execution_root, data_manifest_sha256=data_manifest_sha256)
                 if execution.sha256 != source_snapshot.sha256:
                     raise d3c.D3CContractError("private execution copy differs from the pinned source")
                 execution.verify()
@@ -881,7 +882,7 @@ def run_v2_diff_campaign(
     base_entry: dict[str, Any] = {"schema": LEDGER_SCHEMA, "step": 0, "runs": []}
     if controller is not None:
         try:
-            expected_incumbent_tree = d3c.pin_tree(kit_dir)
+            expected_incumbent_tree = d3c.pin_tree(kit_dir, data_manifest_sha256=data_manifest_sha256)
             expected_incumbent_tree.verify()
         except Exception as error:
             append_stop(base_entry, "stop_controller_contract", error)
@@ -902,7 +903,7 @@ def run_v2_diff_campaign(
     expected_state[0] = base_result.record["code_state_raw_sha256"]
     if controller is not None:
         try:
-            expected_incumbent_tree = d3c.pin_tree(base_result.code_dir)
+            expected_incumbent_tree = d3c.pin_tree(base_result.code_dir, data_manifest_sha256=data_manifest_sha256)
         except Exception as error:
             append_stop(base_entry, "stop_controller_contract", error)
             raise
@@ -983,7 +984,7 @@ def run_v2_diff_campaign(
                         budget=budget_view(step), evaluated=evaluated, frozen_pin=frozen_pin,
                         expected_incumbent_state=expected_state[0],
                         expected_incumbent_tree_sha256=expected_incumbent_tree.sha256,
-                        interpreter=interpreter)
+                        interpreter=interpreter, data_manifest_sha256=data_manifest_sha256)
                 except Exception as error:
                     stop_controller(entry, error)
                 e1_context = prepared.context
@@ -1030,7 +1031,7 @@ def run_v2_diff_campaign(
                         try:
                             if result.code_dir is None:
                                 raise d3c.D3CContractError("executed proposal has no promoted code snapshot")
-                            promoted = d3c.pin_tree(result.code_dir)
+                            promoted = d3c.pin_tree(result.code_dir, data_manifest_sha256=data_manifest_sha256)
                             if promoted.sha256 != prepared.candidate_snapshot.sha256:
                                 raise d3c.D3CContractError(
                                     "promoted candidate complete-tree digest differs from the pinned E1 candidate")
