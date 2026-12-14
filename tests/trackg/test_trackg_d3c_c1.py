@@ -768,6 +768,26 @@ def test_declared_external_data_link_is_accepted_when_manifest_matches(tmp_path)
     assert [call["run_id"] for call in calls] == ["s000_baseline", "s001"]
 
 
+def test_declared_data_link_refuses_missing_or_non_symlink_data(tmp_path):
+    node = make_node(tmp_path)
+    outside = tmp_path / "outside_data"
+    manifest_sha = _write_data_target(outside)
+    shutil.rmtree(node / "data")
+    with pytest.raises(d3c.D3CContractError, match="must have exactly one top-level data symlink"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+    (node / "data").mkdir()
+    with pytest.raises(d3c.D3CContractError, match="must have exactly one top-level data symlink"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
+def test_declared_data_link_refuses_a_symlink_into_the_tree(tmp_path):
+    node = make_node(tmp_path)
+    manifest_sha = _write_data_target(node / "inside_data")
+    _replace_node_data_with_link(node, node / "inside_data")
+    with pytest.raises(d3c.D3CContractError, match="must resolve outside the pinned tree"):
+        d3c.pin_tree(node, data_manifest_sha256=manifest_sha)
+
+
 def test_declared_data_link_refuses_a_second_external_link(tmp_path):
     node = make_node(tmp_path)
     outside = tmp_path / "outside_data"

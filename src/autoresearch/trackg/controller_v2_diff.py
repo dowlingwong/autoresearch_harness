@@ -693,6 +693,10 @@ def _tree_manifest(root: Path, *, data_manifest_sha256: str | None = None) -> di
             raise D3CContractError(f"unsupported special file in tree snapshot: {path}")
 
     visit(root, "")
+    if data_manifest_sha256 is not None:
+        if "data" not in manifest or manifest["data"].get("kind") != "symlink":
+            raise D3CContractError(
+                "a pinned tree with a data manifest pin must have exactly one top-level data symlink")
     return manifest
 
 
