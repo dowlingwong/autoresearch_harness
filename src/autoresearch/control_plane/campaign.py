@@ -126,9 +126,234 @@ class CampaignRunResult:
     records_path: str
     records_written: int
     dry_run: bool
+    # Boundary observer (opt-in, §4F I1): set only when an observer paused the campaign at a
+    # committed decision boundary.  ``to_dict`` omits both fields otherwise, so every
+    # existing serialisation is unchanged.
+    paused: bool = False
+    pause: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        out = asdict(self)
+        if not self.paused:
+            out.pop("paused", None)
+            out.pop("pause", None)
+        return out
+
+
+BOUNDARY_SCHEMA = "campaign_boundary/v1"
+_BUDGET_FIELDS = ("max_worker_runs", "max_worker_seconds", "max_llm_calls",
+                  "worker_runs", "worker_seconds", "llm_calls")
+
+
+class CampaignPause(Exception):
+    """Raised by a ``boundary_observer`` to pause the campaign at the boundary it was shown.
+
+    Honoured only when raised by the observer at a verified, non-terminal decision boundary;
+    raised anywhere else it is an ordinary exception and pauses nothing.
+    """
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(reason)
+        self.reason = str(reason)
+
+
+class BoundaryIntegrityError(RuntimeError):
+    """The decision boundary failed verification; the observer is not called and nothing pauses."""
+
+
+@dataclass(frozen=True)
+class BoundaryState:
+    """The complete loop state after one decision is durably committed (``boundary_observer``).
+
+    Shown to the observer after the record is appended and fsynced, the pending guard released,
+    the editable state restored or kept, the incumbent updated and the budget consumed, and
+    before the next decision starts.  ``state_sha256`` binds every field below except the
+    in-memory incumbent snapshots themselves, which enter it through their per-file digests.
+    """
+
+    schema: str
+    campaign_id: str
+    records_path: str
+    trial_id: str
+    budget_index: int
+    next_budget_index: int
+    consumed_trials: int
+    total_trials: int
+    terminal: bool
+    current_best: float | None
+    incumbent_stack: tuple[Any, ...]
+    incumbent_stack_digest: tuple[dict[str, object], ...]
+    seen_effective_hashes: tuple[str, ...]
+    seen_active_hashes: tuple[str, ...]
+    incumbent_effective_sha256: str
+    pending_unknown_marker: bool
+    compute_budget: dict[str, object]
+    records_on_disk: int
+    records_in_memory: int
+    last_record_sha256: str
+    ledger_sha256: str
+    ledger_bytes: int
+    events_path: str | None
+    events_count: int | None
+    events_sha256: str | None
+    last_event_type: str | None
+    state_sha256: str
+
+    def digest_fields(self) -> dict[str, object]:
+        out = {k: v for k, v in asdict(self).items() if k not in ("incumbent_stack", "state_sha256")}
+        return json.loads(json.dumps(out, sort_keys=True, default=str))
+
+
+def _canonical_sha256(value: object) -> str:
+    import hashlib
+
+    blob = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _fsync_path(path: Path) -> None:
+    import os
+
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _bytes_sha256(path: Path) -> tuple[str, int]:
+    import hashlib
+
+    data = path.read_bytes()
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _committed_boundary(
+    *,
+    campaign_id: str,
+    records_path: Path,
+    store: "TrialAppendStore",
+    event_store: object | None,
+    trial_id: str,
+    budget_index: int,
+    record: Any,
+    expected_records: int,
+    records_in_memory: int,
+    budget_state: BudgetState,
+    compute_budget: ComputeBudget,
+    current_best: float | None,
+    incumbent_stack: list[Any],
+    seen_effective_hashes: set[str],
+    seen_active_hashes: set[str],
+    incumbent_effective: dict[str, str] | None,
+    pending_unknown_marker: bool,
+) -> BoundaryState:
+    """Verify that decision *budget_index* is durably committed and return the boundary state.
+
+    Raises :class:`BoundaryIntegrityError` (the observer is then not called) when the ledger on
+    disk does not end with exactly this decision's record, the pending guard is still held, the
+    event stream does not end with this decision's guard release, or the budget cursor does not
+    match the ledger.
+    """
+    _fsync_path(records_path)
+    on_disk = store.read_all()
+    if len(on_disk) != expected_records:
+        raise BoundaryIntegrityError(
+            f"ledger holds {len(on_disk)} records at the boundary of {trial_id}; expected {expected_records}")
+    last = on_disk[-1] if on_disk else None
+    if last is None or last.trial_id != trial_id or int(last.budget_index) != int(budget_index):
+        raise BoundaryIntegrityError(f"ledger does not end with the committed record of {trial_id}")
+    last_dict = last.to_dict()
+    if _canonical_sha256(last_dict) != _canonical_sha256(record.to_dict()):
+        raise BoundaryIntegrityError(f"the durable record of {trial_id} differs from the decided record")
+    if budget_state.consumed_trials != expected_records:
+        raise BoundaryIntegrityError(
+            f"budget cursor {budget_state.consumed_trials} does not match {expected_records} durable records")
+    guard = _pending_guard_path(records_path)
+    if guard.exists() and guard.read_text(encoding="utf-8").strip():
+        raise BoundaryIntegrityError(f"pending guard still held at the boundary of {trial_id}: {guard}")
+    events_path: Path | None = None
+    events_count: int | None = None
+    events_sha: str | None = None
+    last_event_type: str | None = None
+    raw_path = getattr(event_store, "path", None) if event_store is not None else None
+    if raw_path is not None:
+        events_path = Path(raw_path)
+        if not events_path.is_file():
+            raise BoundaryIntegrityError(f"event stream missing at the boundary of {trial_id}: {events_path}")
+        _fsync_path(events_path)
+        lines = [ln for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        try:
+            last_event = json.loads(lines[-1]) if lines else None
+        except json.JSONDecodeError as error:
+            raise BoundaryIntegrityError(f"event stream damaged at the boundary of {trial_id}") from error
+        if (last_event is None or last_event.get("event_type") != "pending_guard_released"
+                or last_event.get("trial_id") != trial_id):
+            raise BoundaryIntegrityError(
+                f"event stream does not end with the guard release of {trial_id} (work outstanding?)")
+        events_count = len(lines)
+        events_sha, _ = _bytes_sha256(events_path)
+        last_event_type = str(last_event["event_type"])
+    ledger_sha, ledger_bytes = _bytes_sha256(records_path)
+    import hashlib
+
+    stack_digest = tuple(
+        {
+            "files": None if getattr(e, "snapshot", None) is None else {
+                str(k): (None if v is None else hashlib.sha256(v).hexdigest())
+                for k, v in sorted(e.snapshot.contents.items())
+            },
+            "current_best_before": e.current_best_before,
+            "metric": e.metric,
+            "verified": bool(e.verified),
+        }
+        for e in incumbent_stack
+    )
+    fields: dict[str, Any] = {
+        "schema": BOUNDARY_SCHEMA,
+        "campaign_id": campaign_id,
+        "records_path": str(records_path),
+        "trial_id": trial_id,
+        "budget_index": int(budget_index),
+        "next_budget_index": int(budget_state.next_budget_index),
+        "consumed_trials": int(budget_state.consumed_trials),
+        "total_trials": int(budget_state.total_trials),
+        "terminal": bool(budget_state.exhausted or compute_budget.exhausted),
+        "current_best": current_best,
+        "incumbent_stack": tuple(incumbent_stack),
+        "incumbent_stack_digest": stack_digest,
+        "seen_effective_hashes": tuple(sorted(seen_effective_hashes)),
+        "seen_active_hashes": tuple(sorted(seen_active_hashes)),
+        "incumbent_effective_sha256": _canonical_sha256(incumbent_effective),
+        "pending_unknown_marker": bool(pending_unknown_marker),
+        # The six counter fields only: a subclass may carry non-state attributes (a recorder).
+        "compute_budget": {
+            **{k: getattr(compute_budget, k) for k in _BUDGET_FIELDS},
+            "exhausted": bool(compute_budget.exhausted),
+        },
+        "records_on_disk": len(on_disk),
+        "records_in_memory": int(records_in_memory),
+        "last_record_sha256": _canonical_sha256(last_dict),
+        "ledger_sha256": ledger_sha,
+        "ledger_bytes": int(ledger_bytes),
+        "events_path": None if events_path is None else str(events_path),
+        "events_count": events_count,
+        "events_sha256": events_sha,
+        "last_event_type": last_event_type,
+        "state_sha256": "",
+    }
+    probe = BoundaryState(**fields)
+    return replace(probe, state_sha256=_canonical_sha256(probe.digest_fields()))
 
 
 @dataclass(frozen=True)
@@ -1157,6 +1382,7 @@ def run_real_campaign(
     skip_display: str | None = None,
     proposal_observer: object | None = None,
     controller_ledger_view: Any | None = None,
+    boundary_observer: Any | None = None,
 ) -> CampaignRunResult:
     """Run a fixed-budget campaign with a real worker.
 
@@ -1232,9 +1458,26 @@ def run_real_campaign(
     the ledger, the novelty flags and snapshots keep the true ledger.  It is
     used by ``resume_campaign``'s ``ctrl_only`` arm, whose captured trial is a
     skip in the ledger but an executed, discarded trial for the controller.
+
+    **Boundary observer (§4F I1, 20 Dec 2026; opt-in).**  *boundary_observer* ``None``
+    (default) changes nothing: no fsync, no extra read, no event.  A callable is called once
+    per decision with a :class:`BoundaryState`, only after the whole decision is durably
+    committed (record appended and fsynced, guard released, events fsynced, editable state
+    restored or kept, incumbent updated, budget consumed) and before any work of the next
+    decision.  The harness first verifies the cursor, the ledger and event digests, that the
+    event stream ends with this decision's guard release (no outstanding effect) and that the
+    guard is released; a failure raises :class:`BoundaryIntegrityError` and the observer is
+    not called.  The observer may raise :class:`CampaignPause` to end the run at that
+    boundary: one ``campaign_paused`` event is appended (fsynced) and the result has
+    ``paused=True``.  A pause at a terminal boundary (budget exhausted) is refused with
+    :class:`BoundaryIntegrityError`.  A resume passes the state back through the
+    ``initial_*`` arguments.  The observer is refused for ungoverned campaigns.  It replaces
+    reading the loop frame, which no caller may do.
     """
     check_skip_display(skip_display)
     _validate_verify_seed_base(verify_seed_base)
+    if boundary_observer is not None and (ungoverned or not callable(boundary_observer)):
+        raise ValueError("boundary_observer must be callable and requires a governed campaign")
 
     def _controller_prefix(prefix: list[TrialRecord]) -> list[TrialRecord]:
         return prefix if controller_ledger_view is None else list(controller_ledger_view(prefix))
@@ -1986,6 +2229,46 @@ def run_real_campaign(
                 )
             )
         budget_state = budget_state.consume_one()
+        if boundary_observer is not None:
+            boundary = _committed_boundary(
+                campaign_id=campaign_id, records_path=records_path, store=store,
+                event_store=event_store, trial_id=trial_id, budget_index=budget_index,
+                record=record, expected_records=len(existing_records) + len(records),
+                records_in_memory=len(existing_records) + len(records),
+                budget_state=budget_state, compute_budget=compute_budget,
+                current_best=current_best, incumbent_stack=incumbent_stack,
+                seen_effective_hashes=seen_effective_hashes, seen_active_hashes=seen_active_hashes,
+                incumbent_effective=incumbent_effective, pending_unknown_marker=pending_unknown_marker,
+            )
+            try:
+                boundary_observer(boundary)
+            except CampaignPause as pause:
+                if boundary.terminal:
+                    raise BoundaryIntegrityError(
+                        f"pause requested at the terminal boundary of {trial_id}; nothing paused") from pause
+                pause_payload = {
+                    "schema": BOUNDARY_SCHEMA,
+                    "trial_id": trial_id,
+                    "budget_index": int(budget_index),
+                    "next_budget_index": int(boundary.next_budget_index),
+                    "state_sha256": boundary.state_sha256,
+                    "ledger_sha256": boundary.ledger_sha256,
+                    "events_sha256": boundary.events_sha256,
+                    "events_count": boundary.events_count,
+                    "reason": pause.reason,
+                }
+                emit(event_store, campaign_id=campaign_id, trial_id=None,
+                     event_type="campaign_paused", payload=pause_payload)
+                if boundary.events_path is not None:
+                    _fsync_path(Path(boundary.events_path))
+                return CampaignRunResult(
+                    campaign_id=campaign_id,
+                    records_path=str(records_path),
+                    records_written=len(records),
+                    dry_run=False,
+                    paused=True,
+                    pause=pause_payload,
+                )
 
     emit(
         event_store,
